@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import suppress
 
 import pytest
 
@@ -110,40 +111,53 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
             s = next(iter(hub.sessions))
             await s.ring.wait_first()
 
+            async def handle(raw: str) -> None:
+                nonlocal state
+                event = json.loads(raw)
+                data = event["data"]
+                seen.append(event["type"])
+                if event["type"] == "error":
+                    errors.append(data.get("message", ""))
+                elif event["type"] == "confirm.request":
+                    # The user says yes; the count goes in the outcome.
+                    asked.append(data.get("summary") or data.get("line") or "?")
+                    await _send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
+                elif event["type"] == "task.updated" and data.get("title") == case.text:
+                    state = data.get("state", state)
+                elif event["type"] == "computer.commands":
+                    for c in data["cmds"]:
+                        ok, error, observed = mac.run(c["line"])
+                        result = dict(cmd_id=c["cmd_id"], at=now(), ok=ok, observed=observed)
+                        if error:
+                            result["error"] = error
+                        await _send(ws, "computer.command.results", results=[result])
+                        await asyncio.sleep(0.01)
+                        await show(ws)
+
             async def loop() -> None:
                 """Act as the Mac until the task ends: answer every command, then show the screen."""
-                nonlocal state
                 while s.job is None:
                     await asyncio.sleep(0.01)
-                while True:
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), 0.05)
-                    except TimeoutError:
+                recv_task = asyncio.create_task(ws.recv())
+                try:
+                    while True:
                         if s.job.done():
-                            return
-                        continue
-                    if isinstance(raw, bytes):
-                        continue
-                    event = json.loads(raw)
-                    data = event["data"]
-                    seen.append(event["type"])
-                    if event["type"] == "error":
-                        errors.append(data.get("message", ""))
-                    elif event["type"] == "confirm.request":
-                        # The user says yes; the count goes in the outcome.
-                        asked.append(data.get("summary") or data.get("line") or "?")
-                        await _send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
-                    elif event["type"] == "task.updated" and data.get("title") == case.text:
-                        state = data.get("state", state)
-                    elif event["type"] == "computer.commands":
-                        for c in data["cmds"]:
-                            ok, error, observed = mac.run(c["line"])
-                            result = dict(cmd_id=c["cmd_id"], at=now(), ok=ok, observed=observed)
-                            if error:
-                                result["error"] = error
-                            await _send(ws, "computer.command.results", results=[result])
-                            await asyncio.sleep(0.01)
-                            await show(ws)
+                            # Drain frames already sent before s.job returned (e.g. Windows TCP loopback).
+                            done, _ = await asyncio.wait({recv_task}, timeout=0.25)
+                            if not done:
+                                return
+                        else:
+                            done, _ = await asyncio.wait({recv_task, s.job}, return_when=asyncio.FIRST_COMPLETED)
+                            if recv_task not in done:
+                                continue
+                        raw = recv_task.result()
+                        recv_task = asyncio.create_task(ws.recv())
+                        if isinstance(raw, str):
+                            await handle(raw)
+                finally:
+                    recv_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await recv_task
 
             await _send(ws, "input.text.append", text=case.text, spoken=True)
             try:
