@@ -509,7 +509,12 @@ def test_zero_api_browser_url_type_and_screenshot_click(monkeypatch):
     assert voice._parse_click_command("right click folder") == ("folder", "right", False)
     assert voice._parse_click_command("click") is None
     assert voice._validate_click_point({"action": "click", "x": 0.25, "y": 0.75}) == (0.25, 0.75)
-    assert voice._validate_click_point({"action": "click", "x": 1.5, "y": 0.2}) is None
+    assert voice._validate_click_point({"action": "click", "x": 0.053, "y": 283.0}) == pytest.approx((0.053, 0.283))
+    assert voice._validate_click_point({"action": "click", "x": 53.4, "y": 283.4}) == pytest.approx((0.0534, 0.2834))
+    assert voice._validate_click_point({"action": "click", "x_1000": 53, "y_1000": 284}) == pytest.approx(
+        (0.053, 0.284)
+    )
+    assert voice._validate_click_point({"action": "click", "x": 1500, "y": 200}) is None
     assert voice._validate_click_point({"action": "not_found", "note": "Can't find X"}) is None
 
     # 5. Hovering teardrop cursor defines all 7 states + shake curve

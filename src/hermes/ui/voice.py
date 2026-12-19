@@ -1147,14 +1147,24 @@ def _capture_screenshot_png() -> tuple[bytes, int, int] | None:
 
 
 def _validate_click_point(action_obj: dict[str, object]) -> tuple[float, float] | None:
-    """Validate normalized ``0..1`` vision click coordinates."""
+    """Validate and normalize vision click coordinates to ``0..1``.
+
+    Accepts both ``0.0..1.0`` fractions and Gemini's native ``0..1000`` grid
+    (including mixed responses such as ``{"x": 0.053, "y": 283.0}``).
+    """
     if str(action_obj.get("action") or "").strip().lower() != "click":
         return None
+    raw_x = action_obj.get("x_1000") if "x_1000" in action_obj else action_obj.get("x")
+    raw_y = action_obj.get("y_1000") if "y_1000" in action_obj else action_obj.get("y")
     try:
-        nx = float(action_obj.get("x"))  # type: ignore[arg-type]
-        ny = float(action_obj.get("y"))  # type: ignore[arg-type]
+        vx = float(raw_x)  # type: ignore[arg-type]
+        vy = float(raw_y)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+    is_1000_x = "x_1000" in action_obj or vx > 1.0
+    is_1000_y = "y_1000" in action_obj or vy > 1.0
+    nx = vx / 1000.0 if is_1000_x else vx
+    ny = vy / 1000.0 if is_1000_y else vy
     if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
         return None
     return (nx, ny)
@@ -1172,8 +1182,8 @@ def _vision_find_point(png_bytes: bytes, target: str, cfg: Config) -> dict[str, 
     prompt = (
         f'Locate the UI element matching "{target}" in this screenshot. '
         "Reply with ONLY one compact JSON object:\n"
-        '- If found: {"action":"click","x":0.50,"y":0.50,"note":"Clicked ..."}\n'
-        "  (x and y are normalized floats from 0.0 to 1.0 pointing at the center of the element.)\n"
+        '- If found: {"action":"click","x_1000":53,"y_1000":284,"note":"Clicked ..."}\n'
+        "  (x_1000 and y_1000 are integers from 0 to 1000 where 0,0 is top-left and 1000,1000 is bottom-right.)\n"
         f'- If NOT visible: {{"action":"not_found","note":"Can\'t find {target}"}}\n'
         "No markdown, no extra text."
     )
@@ -1318,10 +1328,14 @@ def _run_screenshot_click(target: str, button: str, double: bool, cfg: Config) -
     _log(f"vision click result: {res}")
     pt = _validate_click_point(res)
     if pt is None:
+        if str(res.get("action") or "").strip().lower() == "click":
+            return False, f"Invalid coords for {target}"
         return False, str(res.get("note") or f"Can't find {target}")[:80]
     ok, msg = _click_screen_point(pt[0], pt[1], width, height, button=button, double=double)
     if not ok:
         return False, msg
+    px, py = int(round(pt[0] * width)), int(round(pt[1] * height))
+    _log(f"vision clicked ({px}, {py}) norm=({pt[0]:.3f}, {pt[1]:.3f})")
     return True, str(res.get("note") or f"Clicked {target}")[:80]
 
 
