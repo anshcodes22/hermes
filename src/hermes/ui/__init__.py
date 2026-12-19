@@ -127,7 +127,9 @@ def download_links(repo: str) -> dict[str, str]:
     return {
         "repo": repo,
         "releases_page": f"https://github.com/{repo}/releases/latest",
+        "ubuntu_deb": f"{base}/Hermes-linux-amd64.deb",
         "linux_appimage": f"{base}/Hermes-linux-x86_64.AppImage",
+        "windows_exe": f"{base}/Hermes-windows-x64.exe",
         "windows_msi": f"{base}/Hermes-windows-x64.msi",
         "checksums": f"{base}/SHA256SUMS",
         "latest_json": f"{base}/latest.json",

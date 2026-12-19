@@ -1,7 +1,8 @@
-# Builds and publishes the two desktop setups (Linux AppImage and Windows MSI)
-# to GitHub Releases so an external website can link straight to:
+# Builds and publishes the desktop installers (Ubuntu .deb, Linux AppImage, and
+# Windows .exe) to GitHub Releases so a website or README can link straight to:
+#   https://github.com/<OWNER>/<REPO>/releases/latest/download/Hermes-linux-amd64.deb
 #   https://github.com/<OWNER>/<REPO>/releases/latest/download/Hermes-linux-x86_64.AppImage
-#   https://github.com/<OWNER>/<REPO>/releases/latest/download/Hermes-windows-x64.msi
+#   https://github.com/<OWNER>/<REPO>/releases/latest/download/Hermes-windows-x64.exe
 #   https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json
 #   https://github.com/<OWNER>/<REPO>/releases/latest/download/SHA256SUMS
 #
@@ -110,7 +111,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-      - name: Build and verify Windows MSI
+      - name: Build and verify Windows MSI and EXE installer
         shell: pwsh
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -120,12 +121,16 @@ jobs:
           python -I scripts/ci/check_msi.py tables $msi
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi -Version $env:VERSION
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+          clients/windows/packaging/build-exe.ps1 -Version $env:VERSION
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item $msi out/Hermes-windows-x64.msi
+          Copy-Item "clients/windows/packaging/out/Hermes-windows-x64.exe" out/Hermes-windows-x64.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: desktop-windows
-          path: out/Hermes-windows-x64.msi
+          path: out/Hermes-windows-x64.exe
           if-no-files-found: error
           retention-days: 7
 
