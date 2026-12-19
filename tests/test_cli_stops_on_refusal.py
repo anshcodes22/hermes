@@ -99,17 +99,29 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
     brain.gate.live = True
     timers = []
     holder = {}
+    delivered = threading.Event()
 
     async def confirm(cmd, verdict):
         # terminal_confirm waits on input() in a thread: the loop handles the
         # "y" while the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        # The key is pressed delay_s from now. The timer thread may run late on
-        # a slow machine, so the event carries its intended press time, as the
-        # monitor stamps a real key when the OS delivers it.
-        pressed = time.monotonic() + delay_s
-        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
+        # Wait until loop.py records _answered_t, then stamp the event strictly
+        # delay_s after the prompt closed so a coarse 15.6 ms Windows tick or
+        # runner scheduling pause cannot place the key before _answered_t.
+        prev_answered = brain._answered_t
+
+        def fire():
+            try:
+                deadline = time.monotonic() + 1.0
+                while brain._answered_t == prev_answered and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                base_t = brain._answered_t if brain._answered_t != prev_answered else time.monotonic()
+                holder["monitor"].handle("key_down", keycode, False, base_t + delay_s)
+            finally:
+                delivered.set()
+
+        timer = threading.Timer(delay_s, fire)
         timers.append(timer)
         timer.start()
         return True
@@ -121,6 +133,9 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         post(event)
         if event.kind == "unicode":
             time.sleep(pace_s)
+            # Ensure the scheduled post-prompt key has been queued on the loop
+            # before the executor yields and moves on to the next chunk.
+            delivered.wait(timeout=1.0)
 
     backend.post = paced
     try:
