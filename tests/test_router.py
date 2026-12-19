@@ -43,7 +43,10 @@ def test_classify_complexity(text, expected):
 def test_pick_provider_routes_simple_and_complex():
     cfg = Config(tier=3, provider="gemini:gemini-3.5-flash-lite", simple_provider="ollama:qwen2.5vl:7b")
     assert router.pick_provider("click Search", cfg) == ("ollama:qwen2.5vl:7b", "simple")
-    assert router.pick_provider("summarize this page and then reply", cfg) == ("gemini:gemini-3.5-flash-lite", "primary")
+    assert router.pick_provider("summarize this page and then reply", cfg) == (
+        "gemini:gemini-3.5-flash-lite",
+        "primary",
+    )
     assert router.pick_provider("click Search", cfg, override="fake:demo") == ("fake:demo", "override")
 
 

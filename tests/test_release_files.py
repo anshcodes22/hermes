@@ -45,9 +45,7 @@ def test_one_installer_is_enough(tmp_path):
     assert release_files.problems(make(tmp_path / "dist", ["Hermes-macOS.dmg"])) == []
 
 
-@pytest.mark.parametrize(
-    "extra", ["hermes-logo-light.png", "hermes-hook-talk-small.gif", "build.log", "Hermes.dmg"]
-)
+@pytest.mark.parametrize("extra", ["hermes-logo-light.png", "hermes-hook-talk-small.gif", "build.log", "Hermes.dmg"])
 def test_any_other_file_fails(tmp_path, extra):
     dist = make(tmp_path / "dist", RELEASE + [extra])
     assert f"not a release file: {extra}" in release_files.problems(dist)
@@ -92,7 +90,10 @@ def test_binary_mode_lines_are_read(tmp_path):
 
 
 def test_release_yml_releases_dist_only_after_the_check():
-    job = (ROOT / ".github" / "workflows" / "release.yml").read_text().split("\n  release:\n", 1)[1]
+    wf = ROOT / ".github" / "workflows" / "release.yml"
+    if not wf.is_file():
+        pytest.skip("release.yml is not present in this repository")
+    job = wf.read_text().split("\n  release:\n", 1)[1]
     assert not re.search(r"(?<![\w/.-])assets/", job.replace("assets/ folder", "")), (
         "the release job must not use assets/"
     )

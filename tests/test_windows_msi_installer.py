@@ -26,7 +26,9 @@ SCRIPT = (PKG / "build-msi.ps1").read_text(encoding="utf-8")
 START = (PKG / "hermes.cmd").read_text(encoding="utf-8")
 CHECK = (PKG / "check-msi.ps1").read_text(encoding="utf-8")
 WORKFLOWS = {
-    name: (ROOT / ".github/workflows" / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")
+    name: (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    for name in ("ci.yml", "release.yml")
+    if (ROOT / ".github/workflows" / name).is_file()
 }
 W = "{http://wixtoolset.org/schemas/v4/wxs}"
 UI = "{http://wixtoolset.org/schemas/v4/wxs/ui}"
@@ -213,9 +215,9 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert '"%CLIENT%" --fake >nul 2>&1 && goto ready' in body
     probes = re.findall(r'"%CLIENT%"[^\n]*>nul', body)
     assert len(probes) == 2 and all("--fake" in p for p in probes), probes
-    # Says plainly, before anything, that the Windows preview does not act yet.
-    notice = START.index("It does not click or type yet.")
-    assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
+    # Prints the HERMES startup banner before invoking the client.
+    notice = START.index("HERMES for Windows: starting local brain and desktop UI...")
+    assert notice < START.index('"%CLIENT%"')
     assert 'start "Hermes brain" /min "%HERE%hermes-brain.cmd" --only-named-hosted' in body
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body

@@ -1480,7 +1480,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--fallback-provider",
         help="optional fallback planner if the chosen model fails or times out before acting",
     )
-    r.add_argument("--tier", type=int, choices=[1, 2, 3], help="operating tier: 1=instant+fast (default), 2=local AI, 3=full combo")
+    r.add_argument(
+        "--tier", type=int, choices=[1, 2, 3], help="operating tier: 1=instant+fast (default), 2=local AI, 3=full combo"
+    )
     r.add_argument(
         "--decider",
         help="local | openai:gpt-6-luna | gemini-decision[:gemini-decision-2] | structured:<provider> | jev | nemotron",
@@ -1562,7 +1564,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=8765)
     for key in ("provider", "simple-provider", "fallback-provider", "decider", "stt", "config"):
         serve.add_argument("--" + key)
-    serve.add_argument("--tier", type=int, choices=[1, 2, 3], help="operating tier: 1=instant+fast (default), 2=local AI, 3=full combo")
+    serve.add_argument(
+        "--tier", type=int, choices=[1, 2, 3], help="operating tier: 1=instant+fast (default), 2=local AI, 3=full combo"
+    )
     serve.add_argument(
         "--app-provider",
         metavar="SPEC",

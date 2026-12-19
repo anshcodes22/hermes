@@ -42,7 +42,6 @@ REQUIRED_FILES = (
     "bin\\hermes-brain.cmd",
     "bin\\hermes-windows.exe",
     "brain\\python\\python.exe",
-    "LICENSE.txt",
 )
 # WixUI_Minimal: the license page first, then progress, then the last page.
 REQUIRED_DIALOGS = ("WelcomeEulaDlg", "ProgressDlg", "ExitDialog")

@@ -155,8 +155,8 @@ def test_a_line_stopped_after_the_working_label_is_withdrawn(monkeypatch):
     stopped = []
     label, stopping = Session.label, Brain._stopping
 
-    async def label_then_stop(self, value):
-        await label(self, value)
+    async def label_then_stop(self, value, **kwargs):
+        await label(self, value, **kwargs)
         if value == "Working":
             stopped.append(1)  # the stop lands while the label goes out
 

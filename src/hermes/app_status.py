@@ -110,9 +110,7 @@ def report(status: dict | None, app: Path | None, now: float | None = None) -> t
             "turn on Hermes, or type your request instead."
         )
     if talk:
-        fixes.append(
-            f"Hermes.app's talk shortcut does not work: {talk} Pick another in Hermes > Settings > Shortcuts."
-        )
+        fixes.append(f"Hermes.app's talk shortcut does not work: {talk} Pick another in Hermes > Settings > Shortcuts.")
     return lines, fixes
 
 

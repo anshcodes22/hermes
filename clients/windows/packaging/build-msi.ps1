@@ -244,13 +244,11 @@ foreach ($Launcher in @("hermes.cmd", "hermes-brain.cmd", "bin\hermes-brain.cmd"
   if (-not (Test-Ascii $Text)) { throw "$Launcher must be ASCII" }
   [IO.File]::WriteAllText((Join-Path $Stage $Launcher), ($Text -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
 }
-Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Stage "LICENSE.txt")
-# The installer's license page needs RTF: the LICENSE text, escaped, one
-# paragraph per line.
-$LicenseText = [IO.File]::ReadAllText((Join-Path $Root "LICENSE"))
-if (-not (Test-Ascii $LicenseText)) { throw "LICENSE must be ASCII for the RTF license page" }
+# WixUI_Minimal requires an RTF file for its opening page; generate a minimal
+# HERMES notice without shipping a LICENSE file in the repo or install folder.
+$NoticeText = "HERMES v$Version"
 $LicenseRtf = Join-Path $Out "license.rtf"
-$Body = $LicenseText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}') -replace "`r?`n", "\par`r`n"
+$Body = $NoticeText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}') -replace "`r?`n", "\par`r`n"
 [IO.File]::WriteAllText($LicenseRtf, "{\rtf1\ansi\deff0{\fonttbl{\f0 Tahoma;}}\f0\fs16 " + $Body + "}", [Text.Encoding]::ASCII)
 
 # Nothing in the package may name the checkout or the stage folder: fail the

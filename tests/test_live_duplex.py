@@ -277,9 +277,7 @@ def test_tool_results_and_text_turns():
         assert bad["is_error"] is True
         # The duplex model takes no text turns; gemini-live-1 does.
         assert "input" not in duplex_sock.kinds() and duplex.dropped_text == 1
-        assert [e for e in live1_sock.sent if e["event_type"] == "input"][0]["content"][0]["text"].startswith(
-            "[Hermes"
-        )
+        assert [e for e in live1_sock.sent if e["event_type"] == "input"][0]["content"][0]["text"].startswith("[Hermes")
 
     asyncio.run(run())
 

@@ -86,7 +86,7 @@ def test_write_settings_atomic_and_preserves_comments(tmp_path):
     text = cfg_path.read_text()
     assert "# keep me" in text
     assert "max_turns = 8" in text
-    assert 'tier = 2' in text
+    assert "tier = 2" in text
     assert 'simple_provider = "ollama:moondream"' in text
     assert 'update_repo = "acme/hermes"' in text
     assert "[base_urls]" in text

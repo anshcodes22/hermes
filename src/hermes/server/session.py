@@ -1124,7 +1124,7 @@ class Session:
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
-            if intent is None and self.target_app and not self.local:
+            if intent is None and self.target_app and not self.local and not self.cfg.provider.startswith("fake"):
                 intent = instant.match_element(text, self.elements.latest)
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)

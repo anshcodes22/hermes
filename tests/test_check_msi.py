@@ -43,14 +43,11 @@ def good() -> dict:
             d(BRAIN, "INSTALLFOLDER", "brain"),
             d(PY, BRAIN, "pyth~1|python"),
         ],
-        "Component": [
-            c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
-        ]
+        "Component": [c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"))]
         + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY)],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|hermes.cmd"),
             f("fBrain", "cBrain", "efgh.cmd|hermes-brain.cmd"),
-            f("fLic", "cLic", "LICENSE.txt"),
             f("fBinBrain", "cBinBrain", "ijkl.cmd|hermes-brain.cmd"),
             f("fExe", "cExe", "mnop.exe|hermes-windows.exe"),
             f("fPy", "cPy", "python.exe"),
@@ -113,8 +110,8 @@ def test_the_v020_package_fails_on_every_missing_piece():
     [
         (lambda t: t["File"].pop(0), "no hermes.cmd"),
         # The brain launcher in the top folder only: not found by name on PATH.
-        (lambda t: t["File"].pop(3), "no bin\\hermes-brain.cmd"),
-        (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
+        (lambda t: t["File"].pop(2), "no bin\\hermes-brain.cmd"),
+        (lambda t: t["File"].pop(4), "brain\\python\\python.exe"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no hermes.cmd"),
         (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]hermes-brain.cmd"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),

@@ -33,7 +33,7 @@
       <Directory Id="INSTALLFOLDER" Name="Hermes" />
     </StandardDirectory>
 
-    <!-- Everything build-msi.ps1 staged: bin\, brain\, hermes.cmd, hermes-brain.cmd, LICENSE.txt. -->
+    <!-- Everything build-msi.ps1 staged: bin\, brain\, hermes.cmd, hermes-brain.cmd. -->
     <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
       <Files Include="$(var.StageDir)\**" />
     </ComponentGroup>

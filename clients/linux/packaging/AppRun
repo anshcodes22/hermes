@@ -90,11 +90,6 @@ case "${1:-}" in
   install-desktop) install_desktop; exit 0 ;;
 esac
 
-# Default launch with no arguments: open the HERMES desktop UI.
-if [ "$#" -eq 0 ]; then
-  ui
-fi
-
 need_pipewire
 
 # Only the token made below proves a brain; never one from the environment.

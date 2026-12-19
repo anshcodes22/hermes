@@ -77,9 +77,7 @@ def test_mic_not_asked_is_not_a_problem():
 
 
 def test_installed_app_without_a_check_says_to_open_it_once(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        app_status, "APP_PLACES", (tmp_path / "nowhere/Hermes.app", Path("Applications/Hermes.app"))
-    )
+    monkeypatch.setattr(app_status, "APP_PLACES", (tmp_path / "nowhere/Hermes.app", Path("Applications/Hermes.app")))
     assert app_status.installed_app(tmp_path) is None
     app = tmp_path / "Applications" / "Hermes.app"
     app.mkdir(parents=True)
