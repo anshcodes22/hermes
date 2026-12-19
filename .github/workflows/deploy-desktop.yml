@@ -79,15 +79,17 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-      - name: Build Linux AppImage
+      - name: Build Linux AppImage and .deb
         run: |
           clients/linux/packaging/build-appimage.sh
+          clients/linux/packaging/build-deb.sh
           mkdir -p out
           cp .scratch/appimage/Hermes-x86_64.AppImage out/Hermes-linux-x86_64.AppImage
+          cp .scratch/deb/hermes_*.deb out/Hermes-linux-amd64.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: desktop-linux
-          path: out/Hermes-linux-x86_64.AppImage
+          path: out/*
           if-no-files-found: error
           retention-days: 7
 

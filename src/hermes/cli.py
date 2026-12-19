@@ -1604,6 +1604,13 @@ def build_parser() -> argparse.ArgumentParser:
     ui_cmd.add_argument("--config", help="TOML config path")
     ui_cmd.set_defaults(func=cmd_ui)
 
+    desktop_cmd = sub.add_parser(
+        "desktop", help="launch the hovering HERMES logo, voice control, and Setup/Settings UI"
+    )
+    desktop_cmd.add_argument("--port", type=int, default=0, help="local port on 127.0.0.1 (0 = pick a free port)")
+    desktop_cmd.add_argument("--config", help="TOML config path")
+    desktop_cmd.set_defaults(func=cmd_desktop)
+
     notes = sub.add_parser("notes", help="per-app notes: instructions the model follows in one app only")
     notes.add_argument("--config", help="TOML config path")
     notes.add_argument("--json", action="store_true", help="one JSON object (Hermes.app reads it)")
@@ -1827,8 +1834,10 @@ def exit_with_app(stdin=None) -> None:
 
 
 def cmd_serve(args):
+    from .config import load_credentials
     from .server import serve
 
+    load_credentials()
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
@@ -1956,6 +1965,12 @@ def cmd_ui(args):
     from .ui import serve_ui
 
     return serve_ui(port=args.port, config_path=args.config, open_browser=not args.no_browser)
+
+
+def cmd_desktop(args):
+    from .ui.desktop import launch_desktop
+
+    return launch_desktop(port=args.port, config_path=args.config)
 
 
 def main(argv: list[str] | None = None) -> int:

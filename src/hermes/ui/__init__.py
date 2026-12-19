@@ -35,13 +35,23 @@ from urllib.parse import parse_qs, urlsplit
 
 from .. import __version__, instant, update
 from ..brain import router
-from ..config import CONFIG_PATHS, Config, load_config
+from ..config import (
+    CONFIG_PATHS,
+    CREDENTIAL_ENV_MAP,
+    Config,
+    delete_credential,
+    load_config,
+    load_credentials,
+    save_credential,
+)
 
 HTML_PATH = Path(__file__).with_name("index.html")
+SYMBOL_PATH = Path(__file__).with_name("symbol.png")
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_BODY_BYTES = 64 * 1024
 ALLOWED_KEYS = (
     "tier",
+    "setup_complete",
     "provider",
     "simple_provider",
     "fallback_provider",
@@ -50,6 +60,51 @@ ALLOWED_KEYS = (
     "stt",
     "update_repo",
 )
+
+PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
+    "anthropic": {
+        "label": "Claude (Anthropic)",
+        "provider": "anthropic:claude-sonnet-4-5",
+        "stt": "parakeet:v3",
+        "env": "ANTHROPIC_API_KEY",
+        "placeholder": "sk-ant-...",
+    },
+    "openai": {
+        "label": "OpenAI",
+        "provider": "openai:gpt-6-luna",
+        "stt": "openai:gpt-4o-mini-transcribe",
+        "env": "OPENAI_API_KEY",
+        "placeholder": "sk-...",
+    },
+    "gemini": {
+        "label": "Gemini (Google)",
+        "provider": "gemini:gemini-2.5-flash",
+        "stt": "gemini:gemini-2.5-flash",
+        "env": "GEMINI_API_KEY",
+        "placeholder": "AIza...",
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "provider": "openrouter:anthropic/claude-haiku-5.5",
+        "stt": "parakeet:v3",
+        "env": "OPENROUTER_API_KEY",
+        "placeholder": "sk-or-...",
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "provider": "deepseek:deepseek-flash",
+        "stt": "deepseek:asr",
+        "env": "DEEPSEEK_API_KEY",
+        "placeholder": "sk-...",
+    },
+    "ollama": {
+        "label": "Local (Ollama)",
+        "provider": "ollama:qwen2.5vl:3b",
+        "stt": "whisper-local",
+        "env": "",
+        "placeholder": "No API key needed",
+    },
+}
 
 
 def _current_platform() -> str:
@@ -169,6 +224,8 @@ def write_settings(config_path: Path, updates: dict[str, Any]) -> dict[str, Any]
             if tier not in (1, 2, 3):
                 raise ValueError("tier must be 1, 2, or 3")
             clean[key] = tier
+        elif key == "setup_complete":
+            clean[key] = bool(val)
         elif key == "update_repo":
             repo = str(val or "").strip()
             if repo and not REPO_PATTERN.match(repo):
@@ -260,7 +317,14 @@ def _preview_command(text: str, cfg: Config, *, platform: str, app: str | None) 
     }
 
 
-def _make_handler(token: str, config_path: Path):
+def _make_handler(
+    token: str,
+    config_path: Path,
+    *,
+    env_path: Path | None = None,
+    voice_controller: Any = None,
+    on_setup_done: Any = None,
+):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -316,17 +380,25 @@ def _make_handler(token: str, config_path: Path):
             if parsed.path == "/api/state":
                 cfg = load_config(config_path if config_path.exists() else None)
                 repo = _effective_repo(cfg)
+                voice_info = (
+                    voice_controller.status()
+                    if voice_controller is not None
+                    else {"active": False, "state": "idle", "last_text": "", "last_note": "", "backend": None}
+                )
                 self._json(
                     HTTPStatus.OK,
                     {
                         "version": __version__,
                         "platform": _current_platform(),
                         "config_path": str(config_path),
+                        "setup_complete": bool(cfg.setup_complete),
                         "settings": {k: getattr(cfg, k) for k in ALLOWED_KEYS},
                         "keys_present": {
-                            vendor: bool(cfg.api_key(vendor))
-                            for vendor in ("gemini", "openai", "anthropic", "openrouter", "deepseek")
-                        },
+                            vendor: bool(cfg.api_key(vendor)) for vendor in CREDENTIAL_ENV_MAP if vendor != "groq"
+                        }
+                        | {"groq": bool(os.environ.get("GROQ_API_KEY"))},
+                        "provider_defaults": PROVIDER_DEFAULTS,
+                        "voice": voice_info,
                         "downloads": download_links(repo),
                     },
                 )
@@ -371,6 +443,68 @@ def _make_handler(token: str, config_path: Path):
                     },
                 )
                 return
+            if parsed.path == "/api/credentials":
+                vendor = str(body.get("vendor") or "").strip().lower()
+                api_key = str(body.get("api_key") or "").strip()
+                try:
+                    if body.get("delete"):
+                        env_name = delete_credential(vendor, env_path)
+                        self._json(HTTPStatus.OK, {"ok": True, "vendor": vendor, "env": env_name, "saved": False})
+                    else:
+                        env_name = save_credential(vendor, api_key, env_path)
+                        self._json(HTTPStatus.OK, {"ok": True, "vendor": vendor, "env": env_name, "saved": True})
+                except ValueError as exc:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if parsed.path == "/api/setup/complete":
+                updates = dict(body)
+                updates["setup_complete"] = True
+                if "tier" not in updates:
+                    updates["tier"] = 2
+                try:
+                    saved = write_settings(config_path, updates)
+                except ValueError as exc:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                if callable(on_setup_done):
+                    try:
+                        on_setup_done()
+                    except Exception:
+                        pass
+                cfg = load_config(config_path if config_path.exists() else None)
+                self._json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "saved": saved,
+                        "setup_complete": bool(cfg.setup_complete),
+                        "settings": {k: getattr(cfg, k) for k in ALLOWED_KEYS},
+                    },
+                )
+                return
+            if parsed.path == "/api/voice/toggle":
+                if voice_controller is None:
+                    self._json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": False,
+                            "active": False,
+                            "state": "idle",
+                            "last_note": "Voice listener is available in `hermes desktop`.",
+                        },
+                    )
+                    return
+                want = body.get("active")
+                if want is None:
+                    active = voice_controller.toggle()
+                elif bool(want):
+                    voice_controller.start()
+                    active = True
+                else:
+                    voice_controller.stop()
+                    active = False
+                self._json(HTTPStatus.OK, {"ok": True, **voice_controller.status(), "active": active})
+                return
             if parsed.path == "/api/run":
                 text = str(body.get("text") or "").strip()
                 if not text:
@@ -389,12 +523,22 @@ def _make_handler(token: str, config_path: Path):
 
 
 def create_server(
-    *, port: int = 0, config_path: str | Path | None = None, token: str | None = None
+    *,
+    port: int = 0,
+    config_path: str | Path | None = None,
+    token: str | None = None,
+    env_path: str | Path | None = None,
+    voice_controller: Any = None,
+    on_setup_done: Any = None,
 ) -> tuple[ThreadingHTTPServer, str, str]:
     """Create the local UI HTTP server and return ``(server, url, token)``."""
     tok = token or secrets.token_urlsafe(24)
     cfg_path = Path(config_path).expanduser() if config_path else CONFIG_PATHS[0]
-    server = ThreadingHTTPServer(("127.0.0.1", port), _make_handler(tok, cfg_path))
+    epath = Path(env_path).expanduser() if env_path else None
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        _make_handler(tok, cfg_path, env_path=epath, voice_controller=voice_controller, on_setup_done=on_setup_done),
+    )
     host, actual_port = server.server_address[:2]
     url = f"http://{host}:{actual_port}/#token={tok}"
     return server, url, tok
@@ -418,6 +562,7 @@ def _open_window(url: str) -> None:
 
 
 def serve_ui(*, port: int = 0, config_path: str | Path | None = None, open_browser: bool = True) -> int:
+    load_credentials()
     server, url, _token = create_server(port=port, config_path=config_path)
     print(f"HERMES UI running at {url}", flush=True)
     print("Press Ctrl+C to close.", flush=True)

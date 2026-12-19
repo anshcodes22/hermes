@@ -56,6 +56,9 @@ ui() {
   exec "$PY" -I -c 'import sys; from hermes.cli import main; sys.argv[0] = "hermes-ui"; sys.exit(main())' ui "$@"
 }
 
+desktop() {
+  exec "$PY" -I -B -m hermes.cli desktop "$@"
+}
 install_desktop() {
   src="${APPIMAGE:-}"
   if [ -z "$src" ] || [ ! -e "$src" ]; then
@@ -69,8 +72,9 @@ install_desktop() {
 [Desktop Entry]
 Type=Application
 Name=HERMES
-Comment=HERMES voice and screen desktop agent
-Exec="$src"
+Comment=HERMES voice desktop agent
+Exec="$src" desktop
+Icon=hermes
 Terminal=false
 Categories=Utility;
 EOF
@@ -87,6 +91,7 @@ case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
   ui) shift; ui "$@" ;;
+  desktop) shift; desktop "$@" ;;
   install-desktop) install_desktop; exit 0 ;;
 esac
 

@@ -15,9 +15,10 @@ from hermes.config import CWD_CONFIG_UNTRUSTED, Config
 from hermes.ui import check_latest_release, create_server, write_settings
 
 
-def test_default_tier_is_one_and_untrusted_in_cwd():
-    assert Config().tier == 1
+def test_default_tier_is_two_and_untrusted_in_cwd():
+    assert Config().tier == 2
     assert "tier" in CWD_CONFIG_UNTRUSTED
+    assert "setup_complete" in CWD_CONFIG_UNTRUSTED
     assert "update_repo" in CWD_CONFIG_UNTRUSTED
 
 
@@ -120,6 +121,54 @@ def test_check_latest_release_detects_newer_version(monkeypatch):
     assert out["downloads"]["windows_msi"].endswith("/Hermes-windows-x64.msi")
 
 
+def test_credentials_and_setup_complete_api(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    cfg_path = tmp_path / "config.toml"
+    env_path = tmp_path / ".env"
+    server, url, token = create_server(config_path=cfg_path, env_path=env_path)
+    base = url.split("/#token=", 1)[0]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+
+        def post(path, payload):
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Hermes-Token": token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        saved = post("/api/credentials", {"vendor": "anthropic", "api_key": "sk-ant-test-secret"})
+        assert saved == {"ok": True, "vendor": "anthropic", "env": "ANTHROPIC_API_KEY", "saved": True}
+        assert "sk-ant-test-secret" not in json.dumps(saved)
+        assert env_path.is_file()
+        assert (env_path.stat().st_mode & 0o777) == 0o600
+
+        done = post("/api/setup/complete", {"provider": "anthropic:claude-sonnet-4-5", "stt": "parakeet:v3"})
+        assert done["ok"] is True
+        assert done["setup_complete"] is True
+        assert done["settings"]["tier"] == 2
+        assert "setup_complete = true" in cfg_path.read_text(encoding="utf-8")
+    finally:
+        server.shutdown()
+        server.server_close()
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+
+def test_desktop_voice_rms_and_effective_stt():
+    import struct
+
+    from hermes.ui.voice import _effective_stt_spec, pcm_rms
+
+    assert pcm_rms(b"") == 0.0
+    assert pcm_rms(struct.pack("<4h", 0, 0, 0, 0)) == 0.0
+    assert pcm_rms(struct.pack("<4h", 1000, -1000, 1000, -1000)) == pytest.approx(1000.0)
+    assert _effective_stt_spec(Config(stt="whisper-local")) == "whisper-local"
+
+
 def test_desktop_ui_server_auth_settings_and_tier1_run(tmp_path):
     cfg_path = tmp_path / "config.toml"
     server, url, token = create_server(port=0, config_path=cfg_path)
@@ -135,7 +184,7 @@ def test_desktop_ui_server_auth_settings_and_tier1_run(tmp_path):
         # Authenticated state read
         req = urllib.request.Request(f"{base}/api/state", headers={"X-Hermes-Token": token})
         state = json.loads(urllib.request.urlopen(req, timeout=3).read())
-        assert state["settings"]["tier"] == 1
+        assert state["settings"]["tier"] == 2
         assert "linux_appimage" in state["downloads"]
         assert "windows_msi" in state["downloads"]
 

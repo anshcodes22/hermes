@@ -106,6 +106,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "simple_provider",
         "fallback_provider",
         "tier",
+        "setup_complete",
         "update_repo",
         "stt",
         "stt_early",
@@ -190,9 +191,12 @@ DRIVE_MAX_TURNS = 10
 @dataclass
 class Config:
     provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
-    # Operating tier (1 = fast instant + element clicks by default,
-    # 2 = Tier 1 + simple_provider, 3 = full combo + fallback + Live).
-    tier: int = 1
+    # Operating tier (1 = instant + element clicks only,
+    # 2 = default: Tier 1 + simple/everyday AI & voice without complex routing,
+    # 3 = full combo + fallback + Live).
+    tier: int = 2
+    # True once the first-run desktop setup wizard has been completed.
+    setup_complete: bool = False
     # Optional GitHub "owner/repo" for in-app update notifications and download links.
     update_repo: str = ""
     # Optional planner routing (brain/router.py): use a fast/local model for
@@ -629,6 +633,99 @@ def load_config(
 
     cfg.kept_local = keep_local(cfg)
     return cfg
+
+
+# Private credential file populated by the first-run Setup / Settings UI.
+ENV_FILE = Path.home() / ".config" / "hermes" / ".env"
+CREDENTIAL_ENV_MAP: dict[str, str] = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "groq": "GROQ_API_KEY",
+}
+_ALLOWED_CRED_ENVS = frozenset(CREDENTIAL_ENV_MAP.values())
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        for raw in path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k in _ALLOWED_CRED_ENVS and v:
+                values[k] = v
+    except OSError:
+        return {}
+    return values
+
+
+def _write_env_file(path: Path, values: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    lines = ["# HERMES credentials (managed by HERMES Setup/Settings; keep private)"]
+    for k in sorted(values):
+        v = values[k]
+        if k in _ALLOWED_CRED_ENVS and v:
+            safe = v.replace("\n", "").replace("\r", "")
+            lines.append(f"{k}={safe}")
+    tmp = path.with_suffix(".env.tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+
+
+def load_credentials(path: Path | None = None) -> dict[str, str]:
+    """Load saved API keys from ~/.config/hermes/.env into os.environ (without overwriting existing vars)."""
+    env_path = path if path is not None else ENV_FILE
+    loaded = _parse_env_file(env_path)
+    for k, v in loaded.items():
+        os.environ.setdefault(k, v)
+    return loaded
+
+
+def save_credential(vendor: str, api_key: str, path: Path | None = None) -> str:
+    """Persist one vendor API key into the private 0600 env file and current process env."""
+    env_name = CREDENTIAL_ENV_MAP.get(vendor.strip().lower())
+    if not env_name:
+        raise ValueError(f"unsupported credential vendor: {vendor!r}")
+    key = (api_key or "").strip()
+    if not key or "\n" in key or "\r" in key or len(key) > 512:
+        raise ValueError("invalid API key")
+    env_path = path if path is not None else ENV_FILE
+    values = _parse_env_file(env_path)
+    values[env_name] = key
+    _write_env_file(env_path, values)
+    os.environ[env_name] = key
+    return env_name
+
+
+def delete_credential(vendor: str, path: Path | None = None) -> str:
+    """Remove a saved vendor API key from the private env file and current process env."""
+    env_name = CREDENTIAL_ENV_MAP.get(vendor.strip().lower())
+    if not env_name:
+        raise ValueError(f"unsupported credential vendor: {vendor!r}")
+    env_path = path if path is not None else ENV_FILE
+    values = _parse_env_file(env_path)
+    values.pop(env_name, None)
+    _write_env_file(env_path, values)
+    os.environ.pop(env_name, None)
+    return env_name
 
 
 def split_spec(spec: str) -> tuple[str, str]:
