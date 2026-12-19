@@ -145,7 +145,10 @@ def test_credentials_and_setup_complete_api(tmp_path, monkeypatch):
         assert saved == {"ok": True, "vendor": "anthropic", "env": "ANTHROPIC_API_KEY", "saved": True}
         assert "sk-ant-test-secret" not in json.dumps(saved)
         assert env_path.is_file()
-        assert (env_path.stat().st_mode & 0o777) == 0o600
+        import sys
+
+        if sys.platform != "win32":
+            assert (env_path.stat().st_mode & 0o777) == 0o600
 
         done = post("/api/setup/complete", {"provider": "anthropic:claude-sonnet-4-5", "stt": "parakeet:v3"})
         assert done["ok"] is True
