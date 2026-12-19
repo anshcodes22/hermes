@@ -78,8 +78,8 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     },
     "gemini": {
         "label": "Gemini (Google)",
-        "provider": "gemini:gemini-2.5-flash",
-        "stt": "gemini:gemini-2.5-flash",
+        "provider": "gemini:gemini-3.5-flash-lite",
+        "stt": "gemini:gemini-3.5-flash-lite",
         "env": "GEMINI_API_KEY",
         "placeholder": "AIza...",
     },
@@ -143,8 +143,63 @@ def _parse_semver(tag: str) -> tuple[int, int, int] | None:
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
-def check_latest_release(repo: str, current_version: str = __version__, *, timeout: float = 10.0) -> dict[str, Any]:
-    """Check GitHub Releases API (HTTPS only, no cookies/auth/ids) for a newer tag."""
+INSTALLED_RELEASE_FILE = Path.home() / ".config" / "hermes" / "installed_release.json"
+MAX_INSTALLER_BYTES = 250 * 1024 * 1024  # 250 MiB safety cap
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    """Parse ``<64-hex>  <filename>`` lines from SHA256SUMS."""
+    out: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$", line)
+        if m:
+            out[m.group(2)] = m.group(1).lower()
+    return out
+
+
+def _select_update_asset() -> tuple[str, str]:
+    """Return ``(install_kind, asset_filename)`` for the current platform/install."""
+    if sys.platform == "win32":
+        return "exe", "Hermes-windows-x64.exe"
+    if os.environ.get("APPIMAGE"):
+        return "appimage", "Hermes-linux-x86_64.AppImage"
+    if Path("/usr/lib/hermes/hermes").is_dir() or shutil.which("dpkg"):
+        return "deb", "Hermes-linux-amd64.deb"
+    return "appimage", "Hermes-linux-x86_64.AppImage"
+
+
+def _read_installed_release(path: Path | None = None) -> dict[str, Any]:
+    target = path if path is not None else INSTALLED_RELEASE_FILE
+    if not target.is_file():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_installed_release(info: dict[str, Any], path: Path | None = None) -> None:
+    target = path if path is not None else INSTALLED_RELEASE_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+
+
+def _check_github_https(url: str) -> None:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or host not in update.GITHUB_HOSTS:
+        raise RuntimeError(f"Refused non-GitHub HTTPS URL: {url}")
+
+
+def check_latest_release(
+    repo: str,
+    current_version: str = __version__,
+    *,
+    timeout: float = 10.0,
+    installed_stamp_path: Path | None = None,
+) -> dict[str, Any]:
+    """Check GitHub Releases API (HTTPS only, no cookies/auth/ids) for a newer tag or republished asset."""
     if not REPO_PATTERN.match(repo):
         return {
             "ok": False,
@@ -190,6 +245,35 @@ def check_latest_release(repo: str, current_version: str = __version__, *, timeo
     latest = _parse_semver(tag)
     current = _parse_semver(current_version)
     newer = bool(latest and current and latest > current)
+
+    # Also detect a republished asset on the same tag (e.g. v1.0.0 rebuilt on push).
+    kind, asset_name = _select_update_asset()
+    asset_digest = ""
+    asset_updated_at = ""
+    for asset in data.get("assets") or []:
+        if isinstance(asset, dict) and asset.get("name") == asset_name:
+            asset_updated_at = str(asset.get("updated_at") or "")
+            asset_digest = str(asset.get("digest") or "")
+            break
+    stamp = _read_installed_release(installed_stamp_path)
+    if not newer and stamp and stamp.get("asset_name") == asset_name:
+        if asset_digest and stamp.get("digest") and asset_digest != stamp.get("digest"):
+            newer = True
+        elif asset_updated_at and stamp.get("updated_at") and asset_updated_at != stamp.get("updated_at"):
+            newer = True
+    elif not newer and not stamp and asset_updated_at:
+        # Compare remote asset timestamp against our installed package mtime (grace 120s).
+        try:
+            from datetime import datetime, timezone
+
+            remote_dt = datetime.fromisoformat(asset_updated_at.replace("Z", "+00:00"))
+            pkg_file = Path(__file__)
+            local_dt = datetime.fromtimestamp(pkg_file.stat().st_mtime, tz=timezone.utc)
+            if (remote_dt - local_dt).total_seconds() > 120:
+                newer = True
+        except Exception:
+            pass
+
     html_url = str(data.get("html_url") or "")
     if not html_url.startswith(f"https://github.com/{repo}/"):
         html_url = download_links(repo)["releases_page"]
@@ -200,9 +284,114 @@ def check_latest_release(repo: str, current_version: str = __version__, *, timeo
         "latest_tag": tag,
         "latest_version": tag.lstrip("v"),
         "published_at": str(data.get("published_at") or ""),
+        "asset_name": asset_name,
+        "install_kind": kind,
+        "asset_digest": asset_digest,
+        "asset_updated_at": asset_updated_at,
         "notes_url": html_url,
         "update_available": newer,
         "downloads": download_links(repo),
+    }
+
+
+def download_and_install_update(
+    repo: str,
+    *,
+    timeout: float = 120.0,
+    dest_dir: Path | None = None,
+    installed_stamp_path: Path | None = None,
+    run_installer: bool = True,
+) -> dict[str, Any]:
+    """Download the matching installer from GitHub Releases, verify SHA-256, and launch install."""
+    import hashlib
+    import tempfile
+
+    if not REPO_PATTERN.match(repo):
+        raise ValueError(f"Invalid GitHub repository name: {repo!r}")
+
+    info = check_latest_release(repo, timeout=15.0, installed_stamp_path=installed_stamp_path)
+    if not info.get("ok"):
+        raise RuntimeError(info.get("error") or "Could not reach GitHub Releases")
+
+    tag = info["latest_tag"]
+    kind, asset_name = _select_update_asset()
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    sums_url = f"{base}/SHA256SUMS"
+    asset_url = f"{base}/{asset_name}"
+    _check_github_https(sums_url)
+    _check_github_https(asset_url)
+
+    def _fetch(u: str, max_bytes: int) -> bytes:
+        req = urllib.request.Request(u, headers={"User-Agent": update.USER_AGENT}, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            _check_github_https(resp.geturl())
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = resp.read(64 * 1024)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise RuntimeError("Download exceeded safety size limit")
+                chunks.append(buf)
+        return b"".join(chunks)
+
+    sums = parse_sha256sums(_fetch(sums_url, 256 * 1024).decode("utf-8", "replace"))
+    expected = sums.get(asset_name)
+    if not expected:
+        raise RuntimeError(f"SHA256SUMS does not list {asset_name}; refusing unverified update.")
+
+    payload = _fetch(asset_url, MAX_INSTALLER_BYTES)
+    actual = hashlib.sha256(payload).hexdigest().lower()
+    if actual != expected:
+        raise RuntimeError(f"SHA-256 mismatch for {asset_name}; refusing corrupted download.")
+
+    out_dir = dest_dir if dest_dir is not None else Path(tempfile.gettempdir()) / "hermes-update"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / asset_name
+    target.write_bytes(payload)
+
+    _write_installed_release(
+        {
+            "tag": tag,
+            "asset_name": asset_name,
+            "sha256": actual,
+            "digest": info.get("asset_digest") or f"sha256:{actual}",
+            "updated_at": info.get("asset_updated_at") or "",
+        },
+        path=installed_stamp_path,
+    )
+
+    msg = f"Downloaded & verified {asset_name} ({actual[:12]}…)."
+    if run_installer:
+        if kind == "deb":
+            if shutil.which("pkexec"):
+                subprocess.Popen(["pkexec", "apt", "install", "-y", str(target)])
+                msg = f"Verified {asset_name}. Complete the password prompt to finish updating, then reopen HERMES."
+            else:
+                msg = f"Verified {asset_name} at {target}. Run: sudo apt install -y {target}"
+        elif kind == "appimage":
+            cur = os.environ.get("APPIMAGE")
+            if cur and Path(cur).exists():
+                os.chmod(target, 0o755)
+                shutil.move(str(target), cur)
+                msg = "Updated AppImage! Click Exit and reopen HERMES to run the new version."
+            else:
+                os.chmod(target, 0o755)
+                msg = f"Downloaded & verified {target}."
+        elif kind == "exe":
+            subprocess.Popen([str(target)])
+            msg = f"Verified {asset_name} and launched the installer."
+
+    return {
+        "ok": True,
+        "tag": tag,
+        "asset_name": asset_name,
+        "install_kind": kind,
+        "sha256": actual,
+        "path": str(target),
+        "message": msg,
     }
 
 
@@ -326,6 +515,7 @@ def _make_handler(
     env_path: Path | None = None,
     voice_controller: Any = None,
     on_setup_done: Any = None,
+    on_update_status: Any = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -410,7 +600,13 @@ def _make_handler(
                 qs = parse_qs(parsed.query)
                 override = (qs.get("repo") or [""])[0].strip()
                 repo = override if override and REPO_PATTERN.match(override) else _effective_repo(cfg)
-                self._json(HTTPStatus.OK, check_latest_release(repo))
+                info = check_latest_release(repo)
+                if callable(on_update_status):
+                    try:
+                        on_update_status(bool(info.get("update_available")), str(info.get("latest_tag") or ""))
+                    except Exception:
+                        pass
+                self._json(HTTPStatus.OK, info)
                 return
             self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -507,6 +703,22 @@ def _make_handler(
                     active = False
                 self._json(HTTPStatus.OK, {"ok": True, **voice_controller.status(), "active": active})
                 return
+            if parsed.path == "/api/updates/install":
+                cfg = load_config(config_path if config_path.exists() else None)
+                override = str(body.get("repo") or "").strip()
+                repo = override if override and REPO_PATTERN.match(override) else _effective_repo(cfg)
+                try:
+                    result = download_and_install_update(repo)
+                except Exception as exc:
+                    self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+                if callable(on_update_status):
+                    try:
+                        on_update_status(False, str(result.get("tag") or ""))
+                    except Exception:
+                        pass
+                self._json(HTTPStatus.OK, result)
+                return
             if parsed.path == "/api/run":
                 text = str(body.get("text") or "").strip()
                 if not text:
@@ -532,6 +744,7 @@ def create_server(
     env_path: str | Path | None = None,
     voice_controller: Any = None,
     on_setup_done: Any = None,
+    on_update_status: Any = None,
 ) -> tuple[ThreadingHTTPServer, str, str]:
     """Create the local UI HTTP server and return ``(server, url, token)``."""
     tok = token or secrets.token_urlsafe(24)
@@ -539,7 +752,14 @@ def create_server(
     epath = Path(env_path).expanduser() if env_path else None
     server = ThreadingHTTPServer(
         ("127.0.0.1", port),
-        _make_handler(tok, cfg_path, env_path=epath, voice_controller=voice_controller, on_setup_done=on_setup_done),
+        _make_handler(
+            tok,
+            cfg_path,
+            env_path=epath,
+            voice_controller=voice_controller,
+            on_setup_done=on_setup_done,
+            on_update_status=on_update_status,
+        ),
     )
     host, actual_port = server.server_address[:2]
     url = f"http://{host}:{actual_port}/#token={tok}"

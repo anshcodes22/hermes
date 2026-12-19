@@ -3,21 +3,32 @@
 Captures 16 kHz mono PCM16 from the default microphone using whichever system
 tool is available (`pw-record`, `parec`, or `arecord`), detects utterances with
 lightweight RMS energy endpointing, transcribes them using the configured STT
-provider (`audio/stt.py`), and executes Tier 1 instant commands immediately.
+provider, and executes Tier 1 instant commands immediately. In Tier 2 / Tier 3,
+Tier 1 always runs first; if no instant command matches, the configured LLM
+provider plans a safe desktop action (open app/URL/folder, press shortcut,
+scroll, or display a short answer).
 
 All API keys are loaded strictly from the environment (populated from
 `~/.config/hermes/.env` on desktop launch). Nothing is ever logged with secrets.
+This module stays pure stdlib at import time so it runs on bare system Python 3.
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime
+import json
 import math
+import os
+import re
 import shutil
 import struct
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
+from pathlib import Path
 from typing import Callable
 
 from .. import instant
@@ -26,10 +37,34 @@ from ..config import Config, load_config, load_credentials
 SAMPLE_RATE = 16000
 FRAME_MS = 100
 FRAME_BYTES = int(SAMPLE_RATE * FRAME_MS / 1000) * 2  # PCM16 mono
-SPEECH_RMS_THRESHOLD = 420.0
+SPEECH_RMS_THRESHOLD = 360.0
 SILENCE_END_FRAMES = 9  # ~0.9s silence ends utterance
 MIN_SPEECH_FRAMES = 3  # ~0.3s minimum speech
 MAX_UTTERANCE_FRAMES = 120  # ~12s hard cap per utterance
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+LOG_PATH = Path.home() / ".config" / "hermes" / "desktop.log"
+_LOG_LOCK = threading.Lock()
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9+_ -]{1,48}$")
+_SAFE_APP_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_SHELL_META_RE = re.compile(r"[;&|`$<>\\]")
+
+
+def _log(message: str) -> None:
+    """Append a timestamped diagnostic line to ~/.config/hermes/desktop.log (never secrets)."""
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    clean = str(message).replace("\n", " ").replace("\r", " ")[:400]
+    try:
+        with _LOG_LOCK:
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {clean}\n")
+    except OSError:
+        pass
+
+
+def _is_wayland() -> bool:
+    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
 
 
 def detect_recorder() -> tuple[str, list[str]] | None:
@@ -90,7 +125,8 @@ def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
             subprocess.Popen(
                 [xdotool, "key", "--clearmodifiers", xkey], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
-            ran.append(f"pressed {combo}")
+            suffix = " (X11/XWayland windows only)" if _is_wayland() else ""
+            ran.append(f"pressed {combo}{suffix}")
         elif line.startswith("scroll "):
             parts = line.split()
             if xdotool and len(parts) >= 5:
@@ -102,10 +138,212 @@ def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                ran.append("scrolled")
+                suffix = " (X11/XWayland windows only)" if _is_wayland() else ""
+                ran.append(f"scrolled{suffix}")
             else:
                 return False, "Install xdotool to scroll"
     return (True, ", ".join(ran)) if ran else (False, "No executable action")
+
+
+def _extract_json_object(text: str) -> dict[str, object] | None:
+    """Extract the first JSON object from an LLM reply (handles fenced code blocks)."""
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(raw[start : end + 1])
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _llm_system_prompt() -> str:
+    return (
+        "You are HERMES, a fast Linux desktop voice assistant. "
+        "Reply with ONLY a single compact JSON object describing one safe action:\n"
+        '- Open app, URL, or folder: {"action":"open","target":"firefox","note":"Opening Firefox"}\n'
+        "  (For URLs use https://..., for folders use ~/Downloads or /path, for apps use binary name.)\n"
+        '- Press keyboard shortcut: {"action":"press","keys":"control+t","note":"New tab"}\n'
+        '- Scroll: {"action":"scroll","direction":"down","amount":5,"note":"Scrolling down"}\n'
+        '- Answer a question or explain briefly: {"action":"say","note":"Short plain answer"}\n'
+        "Do NOT include markdown, shell commands, rm/sudo, or extra text outside the JSON."
+    )
+
+
+def _call_llm_json(spec: str, text: str, cfg: Config) -> dict[str, object]:
+    """Ask the configured LLM provider for a single JSON desktop action via stdlib HTTPS."""
+    vendor, _, model = (spec or "").partition(":")
+    vendor = vendor.lower().strip()
+    model = model.strip()
+    sys_prompt = _llm_system_prompt()
+
+    if vendor == "gemini":
+        key = cfg.api_key("gemini")
+        if not key:
+            raise RuntimeError("GEMINI_API_KEY not set")
+        m = model or DEFAULT_GEMINI_MODEL
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+        payload = {
+            "system_instruction": {"parts": [{"text": sys_prompt}]},
+            "contents": [{"parts": [{"text": text}]}],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 180},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        reply = " ".join(str(p.get("text") or "") for p in parts).strip()
+    elif vendor == "anthropic":
+        key = cfg.api_key("anthropic")
+        if not key:
+            raise RuntimeError("ANTHROPIC_API_KEY not set")
+        m = model or "claude-sonnet-4-5"
+        payload = {
+            "model": m,
+            "max_tokens": 180,
+            "system": sys_prompt,
+            "messages": [{"role": "user", "content": text}],
+        }
+        req = urllib.request.Request(
+            "https://api.anthropic.com/v1/messages",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        blocks = data.get("content") or []
+        reply = " ".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict)).strip()
+    elif vendor in ("openai", "openrouter", "deepseek", "ollama"):
+        endpoints = {
+            "openai": "https://api.openai.com/v1/chat/completions",
+            "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+            "deepseek": "https://api.deepseek.com/v1/chat/completions",
+            "ollama": "http://127.0.0.1:11434/v1/chat/completions",
+        }
+        default_models = {
+            "openai": "gpt-6-luna",
+            "openrouter": "anthropic/claude-haiku-5.5",
+            "deepseek": "deepseek-flash",
+            "ollama": "qwen2.5vl:3b",
+        }
+        url = endpoints[vendor]
+        if vendor == "ollama" and getattr(cfg, "base_urls", None):
+            base = str(cfg.base_urls.get("ollama") or "").rstrip("/")
+            if base:
+                url = f"{base}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if vendor != "ollama":
+            key = cfg.api_key(vendor)
+            if not key:
+                raise RuntimeError(f"{vendor.upper()}_API_KEY not set")
+            headers["Authorization"] = f"Bearer {key}"
+        payload = {
+            "model": model or default_models[vendor],
+            "max_tokens": 180,
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": text},
+            ],
+        }
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or [{}]
+        reply = str((choices[0].get("message") or {}).get("content") or "").strip()
+    else:
+        raise RuntimeError(f"Unsupported Tier 2 provider '{spec}'")
+
+    parsed = _extract_json_object(reply)
+    if parsed is not None:
+        return parsed
+    return {"action": "say", "note": reply[:140] or "Done"}
+
+
+def _effective_llm_spec(cfg: Config) -> str:
+    """Pick the best configured LLM backend matching saved API keys."""
+    for candidate in (getattr(cfg, "simple_provider", ""), getattr(cfg, "provider", "")):
+        spec = (candidate or "").strip()
+        if not spec:
+            continue
+        vendor = spec.split(":", 1)[0].lower()
+        if vendor == "ollama" or cfg.api_key(vendor):
+            return spec
+    if cfg.api_key("gemini"):
+        return f"gemini:{DEFAULT_GEMINI_MODEL}"
+    if cfg.api_key("openai"):
+        return "openai:gpt-6-luna"
+    if cfg.api_key("anthropic"):
+        return "anthropic:claude-sonnet-4-5"
+    if cfg.api_key("openrouter"):
+        return "openrouter:anthropic/claude-haiku-5.5"
+    if cfg.api_key("deepseek"):
+        return "deepseek:deepseek-flash"
+    return f"gemini:{DEFAULT_GEMINI_MODEL}"
+
+
+def _execute_llm_action(action_obj: dict[str, object]) -> tuple[bool, str]:
+    """Safely validate and execute one JSON action returned by the Tier 2 planner."""
+    action = str(action_obj.get("action") or "say").strip().lower()
+    note = str(action_obj.get("note") or "").strip()[:140]
+
+    if action == "say":
+        return True, note or "Done"
+
+    if action == "open":
+        target = str(action_obj.get("target") or "").strip()
+        if not target or _SHELL_META_RE.search(target):
+            return False, "Refused unsafe open target"
+        if target.startswith(("http://", "https://")):
+            if not shutil.which("xdg-open"):
+                return False, "xdg-open not available to open URLs"
+            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, note or f"Opened {target}"
+        expanded = os.path.expanduser(target)
+        if os.path.exists(expanded):
+            if shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", expanded], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, note or f"Opened {target}"
+            return False, "xdg-open not available"
+        if not _SAFE_APP_RE.match(target):
+            return False, f"Unrecognized app/target: {target}"
+        if shutil.which(target):
+            subprocess.Popen([target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, note or f"Opened {target}"
+        # Try common Linux alias via xdg-open only for known app names not found on PATH
+        return False, f"App not found: {target}"
+
+    if action == "press":
+        keys = str(action_obj.get("keys") or "").strip().lower()
+        if not keys or not _SAFE_KEY_RE.match(keys):
+            return False, f"Invalid key combo: {keys!r}"
+        return _execute_instant_lines([f"press {keys}"])
+
+    if action == "scroll":
+        direction = str(action_obj.get("direction") or "down").strip().lower()
+        try:
+            amount = max(1, min(10, int(action_obj.get("amount") or 5)))
+        except (TypeError, ValueError):
+            amount = 5
+        dy = amount * 120 if direction != "up" else -amount * 120
+        return _execute_instant_lines([f"scroll at 0 0 {dy}"])
+
+    return False, f"Unsupported action '{action}'"
 
 
 def _pcm_to_wav(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -131,8 +369,6 @@ def _transcribe_pcm(pcm: bytes, stt_spec: str, cfg: Config) -> str:
     except ImportError:
         pass
     import base64
-    import json
-    import urllib.request
 
     wav_bytes = _pcm_to_wav(pcm, SAMPLE_RATE)
     vendor, _, model = stt_spec.partition(":")
@@ -141,7 +377,7 @@ def _transcribe_pcm(pcm: bytes, stt_spec: str, cfg: Config) -> str:
         key = cfg.api_key("gemini")
         if not key:
             raise RuntimeError("GEMINI_API_KEY not set")
-        m = model or "gemini-2.5-flash"
+        m = model or DEFAULT_GEMINI_MODEL
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
         payload = {
             "contents": [
@@ -164,8 +400,12 @@ def _transcribe_pcm(pcm: bytes, stt_spec: str, cfg: Config) -> str:
             headers={"Content-Type": "application/json", "x-goog-api-key": key},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(300).decode("utf-8", "replace").replace("\n", " ")
+            raise RuntimeError(f"Gemini STT HTTP {exc.code} ({m}): {detail[:120]}") from exc
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         return " ".join(p.get("text", "") for p in parts).strip()
     if vendor in ("openai", "whisper-local"):
@@ -211,7 +451,7 @@ def _effective_stt_spec(cfg: Config) -> str:
     if cfg.api_key("openai"):
         return "openai:gpt-4o-mini-transcribe"
     if cfg.api_key("gemini"):
-        return "gemini:gemini-2.5-flash"
+        return f"gemini:{DEFAULT_GEMINI_MODEL}"
     if cfg.api_key("deepseek"):
         return "deepseek:asr"
     return "whisper-local"
@@ -245,6 +485,8 @@ class VoiceController:
                 self._last_note = note
             if text is not None:
                 self._last_text = text
+        if note:
+            _log(f"voice[{state}] {note}")
         if self._on_state is not None:
             try:
                 self._on_state(state)
@@ -328,11 +570,13 @@ class VoiceController:
         buf = bytearray()
         speech_frames = 0
         silence_frames = 0
+        peak_rms = 0.0
 
         try:
             while not self._stop_event.is_set():
                 chunk = stdout.read(FRAME_BYTES)
                 if not chunk:
+                    _log(f"voice recorder {tool} EOF")
                     break
                 rms = pcm_rms(chunk)
                 if rms >= SPEECH_RMS_THRESHOLD:
@@ -341,23 +585,30 @@ class VoiceController:
                         buf.clear()
                         speech_frames = 0
                         silence_frames = 0
+                        peak_rms = rms
+                    elif rms > peak_rms:
+                        peak_rms = rms
                     buf.extend(chunk)
                     speech_frames += 1
                     silence_frames = 0
                     if speech_frames >= MAX_UTTERANCE_FRAMES:
+                        _log(f"voice utterance cap frames={speech_frames} peak_rms={peak_rms:.0f}")
                         self._handle_utterance(bytes(buf))
                         speaking = False
                         buf.clear()
+                        peak_rms = 0.0
                 elif speaking:
                     buf.extend(chunk)
                     silence_frames += 1
                     if silence_frames >= SILENCE_END_FRAMES:
                         if speech_frames >= MIN_SPEECH_FRAMES:
+                            _log(f"voice utterance frames={speech_frames} peak_rms={peak_rms:.0f}")
                             self._handle_utterance(bytes(buf))
                         speaking = False
                         buf.clear()
                         speech_frames = 0
                         silence_frames = 0
+                        peak_rms = 0.0
         finally:
             try:
                 proc.terminate()
@@ -370,37 +621,57 @@ class VoiceController:
                     self._active = False
                     self._state = "idle"
 
+    def _dispatch_command(self, text: str, cfg: Config) -> tuple[bool, str]:
+        """Run Tier 1 instant matching first; in Tier 2/3 fall back to LLM action planning."""
+        intent = instant.match(text, platform="linux", app=None)
+        if intent is not None:
+            try:
+                lines = instant.plan(intent, 1280, 720, (640, 360))
+                ok, note = _execute_instant_lines(lines)
+                return ok, note
+            except instant.InstantError as exc:
+                return False, str(exc)
+
+        if cfg.tier >= 2:
+            spec = _effective_llm_spec(cfg)
+            _log(f"tier{cfg.tier} llm plan via {spec}: {text!r}")
+            try:
+                action_obj = _call_llm_json(spec, text, cfg)
+                _log(f"tier{cfg.tier} llm action: {action_obj}")
+                return _execute_llm_action(action_obj)
+            except urllib.error.HTTPError as exc:
+                detail = exc.read(240).decode("utf-8", "replace").replace("\n", " ")
+                return False, f"AI error HTTP {exc.code} ({spec}): {detail[:100]}"
+            except Exception as exc:
+                return False, f"AI error ({spec}): {str(exc)[:110]}"
+
+        return False, f"No Tier 1 command matched: {text}"
+
     def _handle_utterance(self, pcm: bytes) -> None:
         self._set_state("thinking", note="Transcribing…")
         try:
             load_credentials()
             cfg = load_config(self._config_path if self._config_path and self._config_path.exists() else None)
             stt_spec = _effective_stt_spec(cfg)
+            _log(f"voice stt via {stt_spec} bytes={len(pcm)}")
             text = _transcribe_pcm(pcm, stt_spec, cfg).strip()
         except Exception as exc:
             self._set_state("error", note=f"Voice STT error: {str(exc)[:120]}")
-            time.sleep(1.0)
+            time.sleep(1.5)
             if not self._stop_event.is_set():
                 self._set_state("listening")
             return
 
         if not text:
+            _log("voice stt returned empty text")
             if not self._stop_event.is_set():
                 self._set_state("listening")
             return
 
-        self._set_state("working", text=text, note="Running command…")
-        intent = instant.match(text, platform="linux", app=None)
-        if intent is not None:
-            try:
-                lines = instant.plan(intent, 1280, 720, (640, 360))
-                ok, note = _execute_instant_lines(lines)
-                self._set_state("done" if ok else "error", note=note, text=text)
-            except instant.InstantError as exc:
-                self._set_state("error", note=str(exc), text=text)
-        else:
-            # Tier 2 / Tier 3 task acknowledged — full screen/brain actions run when brain is connected.
-            self._set_state("done", note=f"Heard (Tier {cfg.tier}): {text}", text=text)
-        time.sleep(0.9)
+        _log(f"voice heard (tier {cfg.tier}): {text!r}")
+        self._set_state("working", text=text, note=f"Heard: {text}")
+        ok, note = self._dispatch_command(text, cfg)
+        self._set_state("done" if ok else "error", note=note, text=text)
+        time.sleep(1.5)
         if not self._stop_event.is_set():
             self._set_state("listening")

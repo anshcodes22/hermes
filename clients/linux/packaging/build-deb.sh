@@ -47,7 +47,7 @@ StartupNotify=true
 EOF
 chmod 0644 "$PKG/usr/share/applications/hermes.desktop"
 
-install -m 0644 "$ROOT/assets/hermes-favicon.png" "$PKG/usr/share/icons/hicolor/256x256/apps/hermes.png"
+install -m 0644 "$ROOT/assets/hermes-icon-transparent.png" "$PKG/usr/share/icons/hicolor/256x256/apps/hermes.png"
 install -m 0644 "$ROOT/clients/linux/packaging/hermes.svg" "$PKG/usr/share/icons/hicolor/scalable/apps/hermes.svg"
 
 # DEBIAN/control

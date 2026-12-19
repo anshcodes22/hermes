@@ -172,6 +172,188 @@ def test_desktop_voice_rms_and_effective_stt():
     assert _effective_stt_spec(Config(stt="whisper-local")) == "whisper-local"
 
 
+def test_parse_sha256sums_and_republished_release_detection(tmp_path, monkeypatch):
+    from hermes.ui import parse_sha256sums
+
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+    sums = parse_sha256sums(f"{digest_a}  Hermes-linux-amd64.deb\n{digest_b} *Hermes-windows-x64.exe\nnot-a-sum\n")
+    assert sums == {
+        "Hermes-linux-amd64.deb": digest_a,
+        "Hermes-windows-x64.exe": digest_b,
+    }
+
+    stamp = tmp_path / "installed_release.json"
+    stamp.write_text(
+        json.dumps(
+            {
+                "tag": "v1.0.0",
+                "asset_name": "Hermes-linux-amd64.deb",
+                "digest": f"sha256:{digest_a}",
+                "updated_at": "2026-12-19T10:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _n=-1):
+            return json.dumps(
+                {
+                    "tag_name": "v1.0.0",
+                    "published_at": "2026-12-19T10:00:00Z",
+                    "html_url": "https://github.com/acme/hermes/releases/tag/v1.0.0",
+                    "assets": [
+                        {
+                            "name": "Hermes-linux-amd64.deb",
+                            "digest": f"sha256:{digest_b}",
+                            "updated_at": "2026-12-19T12:00:00Z",
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+
+    monkeypatch.setattr("hermes.ui._select_update_asset", lambda: ("deb", "Hermes-linux-amd64.deb"))
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=10.0: FakeResp())
+    out = check_latest_release("acme/hermes", current_version="1.0.0", installed_stamp_path=stamp)
+    assert out["ok"] is True
+    assert out["update_available"] is True
+    assert out["asset_name"] == "Hermes-linux-amd64.deb"
+
+
+def test_download_and_install_update_verifies_sha256(tmp_path, monkeypatch):
+    import hashlib
+
+    from hermes.ui import download_and_install_update
+
+    payload = b"fake-deb-binary-content"
+    good_sha = hashlib.sha256(payload).hexdigest()
+    bad_sha = "0" * 64
+    stamp = tmp_path / "installed_release.json"
+    dest = tmp_path / "dl"
+
+    monkeypatch.setattr("hermes.ui._select_update_asset", lambda: ("deb", "Hermes-linux-amd64.deb"))
+    monkeypatch.setattr(
+        "hermes.ui.check_latest_release",
+        lambda repo, timeout=15.0, installed_stamp_path=None: {
+            "ok": True,
+            "latest_tag": "v1.0.0",
+            "asset_digest": f"sha256:{good_sha}",
+            "asset_updated_at": "2026-12-19T12:00:00Z",
+        },
+    )
+
+    def make_urlopen(sums_sha: str):
+        def _fake(req, timeout=120.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            body = f"{sums_sha}  Hermes-linux-amd64.deb\n".encode("utf-8") if url.endswith("SHA256SUMS") else payload
+
+            class R:
+                def __init__(self):
+                    self._sent = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def geturl(self):
+                    return url
+
+                def read(self, _n=-1):
+                    if self._sent:
+                        return b""
+                    self._sent = True
+                    return body
+
+            return R()
+
+        return _fake
+
+    # Mismatch must raise and leave no file behind
+    monkeypatch.setattr("urllib.request.urlopen", make_urlopen(bad_sha))
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        download_and_install_update("acme/hermes", dest_dir=dest, installed_stamp_path=stamp, run_installer=False)
+    assert not (dest / "Hermes-linux-amd64.deb").exists()
+
+    # Verified download succeeds and writes stamp
+    monkeypatch.setattr("urllib.request.urlopen", make_urlopen(good_sha))
+    res = download_and_install_update("acme/hermes", dest_dir=dest, installed_stamp_path=stamp, run_installer=False)
+    assert res["ok"] is True
+    assert res["sha256"] == good_sha
+    assert (dest / "Hermes-linux-amd64.deb").read_bytes() == payload
+    saved_stamp = json.loads(stamp.read_text(encoding="utf-8"))
+    assert saved_stamp["sha256"] == good_sha
+
+
+def test_tier2_voice_includes_tier1_then_falls_back_to_llm(monkeypatch):
+    from hermes.ui import voice
+
+    vc = voice.VoiceController()
+    llm_calls: list[str] = []
+    executed: list[str] = []
+
+    monkeypatch.setattr(voice, "_execute_instant_lines", lambda lines: (executed.extend(lines) or True, "instant ok"))
+    monkeypatch.setattr(
+        voice,
+        "_call_llm_json",
+        lambda spec, text, cfg: llm_calls.append(text) or {"action": "say", "note": "42"},
+    )
+
+    cfg = Config(tier=2, provider="gemini:gemini-3.5-flash-lite")
+
+    # Tier 1 instant command must run immediately with ZERO LLM calls
+    ok, note = vc._dispatch_command("open browser", cfg)
+    assert ok is True
+    assert note == "instant ok"
+    assert executed == ['open "google-chrome"']
+    assert llm_calls == []
+
+    # Non-instant request falls through to LLM in Tier 2
+    ok2, note2 = vc._dispatch_command("what is the answer to life", cfg)
+    assert ok2 is True
+    assert note2 == "42"
+    assert llm_calls == ["what is the answer to life"]
+
+    # Unsafe shell target must be refused
+    ok3, note3 = voice._execute_llm_action({"action": "open", "target": "firefox; rm -rf /"})
+    assert ok3 is False
+    assert "unsafe" in note3.lower()
+
+
+def test_ui_html_and_shortcut_icon_assets():
+    from pathlib import Path
+
+    from hermes.ui import HTML_PATH, SYMBOL_PATH
+
+    html = HTML_PATH.read_text(encoding="utf-8")
+    assert "color-scheme: light" in html
+    assert "color-scheme: dark" in html
+    assert "appearance: none" in html
+    assert 'id="btnInstallUpdate"' in html
+    assert "gemini-3.5-flash-lite" in html
+    assert "gemini-2.5-flash" not in html
+    assert SYMBOL_PATH.is_file()
+
+    icon_path = Path(__file__).resolve().parents[1] / "assets" / "hermes-icon-transparent.png"
+    assert icon_path.is_file()
+    from PIL import Image
+
+    img = Image.open(icon_path).convert("RGBA")
+    # Corners must be completely transparent (black symbol only, no white box)
+    assert img.getpixel((0, 0))[3] == 0
+    assert img.getpixel((img.width - 1, 0))[3] == 0
+
+
 def test_desktop_ui_server_auth_settings_and_tier1_run(tmp_path):
     cfg_path = tmp_path / "config.toml"
     server, url, token = create_server(port=0, config_path=cfg_path)
