@@ -37,7 +37,7 @@ from ..config import Config, load_config, load_credentials
 SAMPLE_RATE = 16000
 FRAME_MS = 100
 FRAME_BYTES = int(SAMPLE_RATE * FRAME_MS / 1000) * 2  # PCM16 mono
-SPEECH_RMS_THRESHOLD = 520.0
+SPEECH_RMS_THRESHOLD = 350.0
 SILENCE_END_FRAMES = 9  # ~0.9s silence ends utterance
 MIN_SPEECH_FRAMES = 5  # ~0.5s minimum speech
 MAX_UTTERANCE_FRAMES = 120  # ~12s hard cap per utterance
@@ -593,19 +593,34 @@ def _transcribe_pcm(pcm: bytes, stt_spec: str, cfg: Config) -> str:
     raise RuntimeError(f"STT provider '{stt_spec}' requires httpx (pip install httpx)")
 
 
+def _has_httpx() -> bool:
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("httpx") is not None
+    except Exception:
+        return False
+
+
 def _effective_stt_spec(cfg: Config) -> str:
-    """Pick the best configured STT backend matching saved API keys."""
+    """Pick the best configured STT backend matching saved API keys and installed deps."""
     configured = (getattr(cfg, "stt", "") or "").strip()
     if configured:
         vendor = configured.split(":", 1)[0].lower()
-        if vendor in ("whisper-local", "parakeet", "canary", "whisper", "fake"):
+        if vendor in ("whisper-local", "fake"):
             return configured
-        if cfg.api_key(vendor):
+        if vendor in ("parakeet", "canary", "whisper"):
+            if _has_httpx():
+                return configured
+            # Bare system Python without httpx cannot run local sherpa/stt backends;
+            # fall through to a configured cloud key if available.
+            _log(f"stt {configured!r} needs httpx; checking configured API keys")
+        elif cfg.api_key(vendor):
             return configured
-    if cfg.api_key("openai"):
-        return "openai:gpt-4o-mini-transcribe"
     if cfg.api_key("gemini"):
         return f"gemini:{DEFAULT_GEMINI_MODEL}"
+    if cfg.api_key("openai"):
+        return "openai:gpt-4o-mini-transcribe"
     if cfg.api_key("deepseek"):
         return "deepseek:asr"
     return "whisper-local"

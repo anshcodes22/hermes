@@ -403,7 +403,7 @@
               <option value="gemini:gemini-3.5-flash-lite">Gemini Audio (uses Gemini key)</option>
               <option value="deepseek:asr">DeepSeek ASR (uses DeepSeek key)</option>
               <option value="whisper-local">Local Whisper server (loopback, offline)</option>
-              <option value="parakeet:v3">On-device Parakeet v3 (offline)</option>
+              <option value="parakeet:v3">On-device Parakeet v3 (requires local install)</option>
             </select>
           </div>
           <div class="wiz-actions">
@@ -483,7 +483,7 @@
           <option value="gemini:gemini-3.5-flash-lite">Gemini Audio (gemini-3.5-flash-lite)</option>
           <option value="deepseek:asr">DeepSeek ASR</option>
           <option value="whisper-local">Local Whisper server (offline)</option>
-          <option value="parakeet:v3">On-device Parakeet v3 (offline)</option>
+          <option value="parakeet:v3">On-device Parakeet v3 (requires local install)</option>
         </select>
 
         <!-- Primary / Simple Model -->
@@ -567,7 +567,8 @@ function syncWizVendorUI() {
   const d = DEFAULTS[v] || DEFAULTS.openai;
   $('wizKey').placeholder = d.placeholder;
   $('wizKey').disabled = v === 'ollama';
-  $('wizStt').value = d.stt;
+  $('wizStt').value = (d.stt === 'parakeet:v3' && state.keys_present.gemini) ? 'gemini:gemini-3.5-flash-lite'
+    : ((d.stt === 'parakeet:v3' && state.keys_present.openai) ? 'openai:gpt-4o-mini-transcribe' : d.stt);
   $('wizProviderHint').textContent = d.hint;
   document.querySelectorAll('.hero-pill').forEach(el => el.classList.toggle('active', el.dataset.wizVendor === v));
   if (v === 'ollama') {

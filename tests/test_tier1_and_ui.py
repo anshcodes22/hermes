@@ -161,15 +161,21 @@ def test_credentials_and_setup_complete_api(tmp_path, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
 
-def test_desktop_voice_rms_and_effective_stt():
+def test_desktop_voice_rms_and_effective_stt(monkeypatch):
     import struct
 
+    from hermes.ui import voice
     from hermes.ui.voice import _effective_stt_spec, pcm_rms
 
     assert pcm_rms(b"") == 0.0
     assert pcm_rms(struct.pack("<4h", 0, 0, 0, 0)) == 0.0
     assert pcm_rms(struct.pack("<4h", 1000, -1000, 1000, -1000)) == pytest.approx(1000.0)
     assert _effective_stt_spec(Config(stt="whisper-local")) == "whisper-local"
+
+    # Without httpx, parakeet:v3 must fall back to a configured Gemini key
+    monkeypatch.setattr(voice, "_has_httpx", lambda: False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-placeholder")
+    assert _effective_stt_spec(Config(stt="parakeet:v3")) == f"gemini:{voice.DEFAULT_GEMINI_MODEL}"
 
 
 def test_parse_sha256sums_and_republished_release_detection(tmp_path, monkeypatch):
