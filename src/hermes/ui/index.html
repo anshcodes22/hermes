@@ -323,6 +323,31 @@
   .full-w { width: 100%; }
   .tiny-note { font-size: 11.5px; color: var(--muted); margin-top: 8px; min-height: 16px; }
   .tiny-note.ok { color: var(--ok); }
+  .tier-matrix {
+    display: grid; gap: 6px; margin-top: 8px;
+  }
+  .tier-row {
+    border: 1px solid var(--border); background: var(--surface); border-radius: 10px;
+    padding: 8px 10px; font-size: 11.5px; line-height: 1.38; color: var(--muted);
+  }
+  .tier-row strong { color: var(--text); }
+  .tier-row.active { border-color: var(--coral); background: var(--coral-soft); }
+  .log-box {
+    max-height: 165px; overflow-y: auto; border: 1px solid var(--border);
+    background: var(--surface); border-radius: 11px; padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px; line-height: 1.45;
+  }
+  .log-row { display: flex; gap: 6px; padding: 2px 0; border-bottom: 1px solid rgba(127,127,127,0.1); }
+  .log-row:last-child { border-bottom: 0; }
+  .log-ts { color: var(--muted); flex: 0 0 auto; }
+  .log-tag { font-weight: 700; flex: 0 0 60px; text-transform: uppercase; font-size: 9.5px; padding-top: 1px; }
+  .log-tag.heard { color: #3b82f6; }
+  .log-tag.executed { color: var(--ok); }
+  .log-tag.ignored { color: var(--muted); }
+  .log-tag.error { color: #ef4444; }
+  .log-tag.brain { color: var(--coral); }
+  .log-msg { color: var(--text); word-break: break-word; }
 </style>
 </head>
 <body>
@@ -450,12 +475,23 @@
         </div>
 
         <!-- Tier Segmented Control -->
+        <div class="section-lbl" style="margin-top:0;">
+          <span>Performance Tier</span>
+          <span id="brainBadge" class="badge">Standalone</span>
+        </div>
         <div class="seg" role="group" aria-label="Performance tier">
           <button data-tier="1">Tier 1</button>
           <button data-tier="2" class="active">Tier 2</button>
           <button data-tier="3">Tier 3</button>
         </div>
-        <p class="tier-hint" id="tierHint">Handles instant commands and everyday voice tasks without very complex routing.</p>
+        <p class="tier-hint" id="tierHint">Includes all of Tier 1 (instant commands) plus everyday AI voice tasks.</p>
+
+        <!-- Tier Functionality Breakdown -->
+        <div class="tier-matrix" id="tierMatrix">
+          <div class="tier-row" data-tier-info="1"><strong>Tier 1 — Instant:</strong> Zero-latency offline app/folder opening, browser tabs, scrolling, copy/paste, and shortcuts (English &amp; Spanish). No AI calls.</div>
+          <div class="tier-row active" data-tier-info="2"><strong>Tier 2 — Everyday (Default):</strong> Includes <strong>all of Tier 1</strong> plus voice AI in any language (English, Hindi, Hinglish, etc.), smart folder lookup, focus existing open apps, websites, short answers, and ignoring background chatter.</div>
+          <div class="tier-row" data-tier-info="3"><strong>Tier 3 — Full Brain:</strong> Includes <strong>all of Tier 1 &amp; 2</strong> plus full brain connection, screen vision, element clicking, typing, multi-step tasks, and fallback models.</div>
+        </div>
 
         <div class="divider"></div>
 
@@ -490,9 +526,6 @@
         <div class="section-lbl"><span>Model ID</span></div>
         <input type="text" id="setProvider" class="full-w" placeholder="openai:gpt-6-luna">
 
-        <div class="section-lbl"><span>Updates Repository</span></div>
-        <input type="text" id="setRepo" class="full-w" placeholder="anshcodes22/hermes">
-
         <div class="wiz-actions" style="margin-top:16px;">
           <button class="cta ghost" id="btnCheckUpdates">Check updates</button>
           <button class="cta" id="btnSave">Save Settings</button>
@@ -501,6 +534,17 @@
           <button class="cta ghost" id="btnOpenSetup" style="font-size:12px;padding:6px 12px;">Re-run Setup Wizard</button>
         </div>
         <div class="tiny-note" id="saveStatus"></div>
+
+        <div class="divider"></div>
+
+        <!-- Live Activity Log (everything heard & executed) -->
+        <div class="section-lbl" style="margin-top:0;">
+          <span>Activity Log (Heard &amp; Executed)</span>
+          <button class="icon-btn" id="btnRefreshLog" title="Refresh log" style="width:auto;padding:2px 8px;font-size:11px;">Refresh</button>
+        </div>
+        <div class="log-box" id="logBox">
+          <div class="log-row"><span class="log-msg" style="color:var(--muted);">No activity yet.</span></div>
+        </div>
       </div>
     </div>
   </div>
@@ -603,7 +647,46 @@ function setWizStep(n) {
 function setTierUI(tier) {
   setTier = Number(tier) || 2;
   document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('active', Number(b.dataset.tier) === setTier));
+  document.querySelectorAll('[data-tier-info]').forEach(r => r.classList.toggle('active', Number(r.dataset.tierInfo) === setTier));
   $('tierHint').textContent = TIER_HINTS[setTier] || TIER_HINTS[2];
+}
+
+function renderBrain(running) {
+  const b = $('brainBadge');
+  if (!b) return;
+  b.textContent = running ? 'Brain Connected' : 'Standalone Voice';
+  b.className = 'badge' + (running ? ' ok' : '');
+}
+
+async function refreshLog() {
+  try {
+    const data = await api('/api/log?limit=80');
+    const box = $('logBox');
+    if (!box) return;
+    const entries = data.entries || [];
+    if (!entries.length) {
+      box.innerHTML = '<div class="log-row"><span class="log-msg" style="color:var(--muted);">No activity yet.</span></div>';
+      return;
+    }
+    box.innerHTML = '';
+    for (const e of entries) {
+      const row = document.createElement('div');
+      row.className = 'log-row';
+      const ts = document.createElement('span');
+      ts.className = 'log-ts';
+      ts.textContent = String(e.ts || '').slice(11);
+      const tag = document.createElement('span');
+      tag.className = 'log-tag ' + (e.kind || 'info');
+      tag.textContent = e.kind || 'info';
+      const msg = document.createElement('span');
+      msg.className = 'log-msg';
+      msg.textContent = e.message || '';
+      row.appendChild(ts);
+      row.appendChild(tag);
+      row.appendChild(msg);
+      box.appendChild(row);
+    }
+  } catch (_) {}
 }
 
 function renderVoice(v) {
@@ -718,7 +801,6 @@ $('btnSave').onclick = async () => {
         tier: setTier,
         provider: $('setProvider').value.trim(),
         stt: $('setStt').value,
-        update_repo: $('setRepo').value.trim(),
       }),
     });
     $('saveStatus').textContent = 'Settings saved ✓';
@@ -744,6 +826,7 @@ async function checkUpdates() {
 }
 $('btnCheckUpdates').onclick = checkUpdates;
 $('btnOpenSetup').onclick = () => loadState('setup');
+$('btnRefreshLog').onclick = refreshLog;
 $('btnInstallUpdate').onclick = async () => {
   const btn = $('btnInstallUpdate');
   btn.disabled = true;
@@ -753,7 +836,7 @@ $('btnInstallUpdate').onclick = async () => {
   try {
     const res = await api('/api/updates/install', {
       method: 'POST',
-      body: JSON.stringify({ repo: $('setRepo').value.trim() }),
+      body: JSON.stringify({}),
     });
     $('saveStatus').textContent = res.message || 'Update started ✓';
     $('saveStatus').className = 'tiny-note ok';
@@ -776,7 +859,6 @@ async function loadState(viewOverride) {
   $('setVendor').value = v;
   $('setProvider').value = s.provider || DEFAULTS.openai.provider;
   $('setStt').value = s.stt || DEFAULTS[v].stt;
-  $('setRepo').value = s.update_repo || 'anshcodes22/hermes';
   wizTier = Number(s.tier) || 2;
   document.querySelectorAll('[data-wiz-tier]').forEach(x => x.classList.toggle('selected', Number(x.dataset.wizTier) === wizTier));
   setTierUI(s.tier || 2);
@@ -784,11 +866,15 @@ async function loadState(viewOverride) {
   syncWizVendorUI();
   syncSetVendorUI();
   renderVoice(state.voice);
+  renderBrain(!!state.brain_running);
 
   const showSetup = viewOverride ? (viewOverride === 'setup') : (forcedView === 'setup' || (forcedView !== 'settings' && !state.setup_complete));
   $('setupView').classList.toggle('hidden', !showSetup);
   $('settingsView').classList.toggle('hidden', showSetup);
-  if (!showSetup) checkUpdates();
+  if (!showSetup) {
+    checkUpdates();
+    refreshLog();
+  }
 }
 
 loadState().catch(err => {
@@ -800,8 +886,10 @@ setInterval(async () => {
   try {
     const st = await api('/api/state');
     renderVoice(st.voice);
+    renderBrain(!!st.brain_running);
+    refreshLog();
   } catch (_) {}
-}, 1800);
+}, 2000);
 </script>
 </body>
 </html>

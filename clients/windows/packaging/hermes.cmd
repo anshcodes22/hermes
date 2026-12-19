@@ -95,9 +95,9 @@ exit /b 1
 :ready
 if /i "%~1"=="--cli" goto cli_loop
 if exist "%HERE%brain\python\python.exe" (
-  echo HERMES is ready. Opening the desktop UI window...
-  echo Close this window to stop the UI.
-  "%HERE%brain\python\python.exe" -I -B -m hermes.cli ui
+  echo HERMES is ready. Launching hovering logo and desktop UI...
+  echo Close this window to stop HERMES.
+  "%HERE%brain\python\python.exe" -I -B -m hermes.cli desktop
   exit /b %errorlevel%
 )
 

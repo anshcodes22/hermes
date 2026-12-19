@@ -1,12 +1,13 @@
-"""Voice-only desktop listener for Linux (no terminal required).
+"""Voice-only desktop listener for Linux and Windows (no terminal required).
 
 Captures 16 kHz mono PCM16 from the default microphone using whichever system
-tool is available (`pw-record`, `parec`, or `arecord`), detects utterances with
-lightweight RMS energy endpointing, transcribes them using the configured STT
-provider, and executes Tier 1 instant commands immediately. In Tier 2 / Tier 3,
-Tier 1 always runs first; if no instant command matches, the configured LLM
-provider plans a safe desktop action (open app/URL/folder, press shortcut,
-scroll, or display a short answer).
+tool is available (`pw-record`, `parec`, or `arecord` on Linux; stdlib `winmm.dll`
+on Windows), detects utterances with lightweight RMS energy endpointing,
+transcribes them using the configured STT provider, and executes Tier 1 instant
+commands immediately. In Tier 2 / Tier 3, Tier 1 always runs first; if no instant
+command matches, the configured LLM provider plans a safe desktop action (open
+app/URL/folder, focus existing window, press shortcut, scroll, or display a
+short answer).
 
 All API keys are loaded strictly from the environment (populated from
 `~/.config/hermes/.env` on desktop launch). Nothing is ever logged with secrets.
@@ -22,8 +23,10 @@ import math
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -43,8 +46,11 @@ MIN_SPEECH_FRAMES = 5  # ~0.5s minimum speech
 MAX_UTTERANCE_FRAMES = 120  # ~12s hard cap per utterance
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+BRAIN_HOST = "127.0.0.1"
+BRAIN_PORT = 8765
 LOG_PATH = Path.home() / ".config" / "hermes" / "desktop.log"
 _LOG_LOCK = threading.Lock()
+_LOG_LINE_RE = re.compile(r"^\[([^\]]+)\]\s+(.*)$")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9+_ -]{1,48}$")
 _SAFE_APP_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 _SHELL_META_RE = re.compile(r"[;&|`$<>\\]")
@@ -63,12 +69,178 @@ def _log(message: str) -> None:
         pass
 
 
+def read_log_entries(limit: int = 100) -> list[dict[str, str]]:
+    """Return the latest entries from desktop.log for the Settings Activity Log."""
+    if not LOG_PATH.is_file():
+        return []
+    try:
+        lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    entries: list[dict[str, str]] = []
+    for raw in lines[-max(1, min(300, limit)) :]:
+        m = _LOG_LINE_RE.match(raw)
+        if not m:
+            continue
+        ts, msg = m.group(1), m.group(2)
+        if msg.startswith("voice heard "):
+            kind = "heard"
+        elif (
+            msg.startswith("voice[done]") or msg.startswith("tier2 llm action:") or msg.startswith("tier3 llm action:")
+        ):
+            kind = "executed"
+        elif "ignored" in msg:
+            kind = "ignored"
+        elif msg.startswith("voice[error]") or "error" in msg.lower():
+            kind = "error"
+        elif msg.startswith("brain"):
+            kind = "brain"
+        else:
+            kind = "info"
+        entries.append({"ts": ts, "kind": kind, "message": msg})
+    entries.reverse()
+    return entries
+
+
+def check_brain_running(host: str = BRAIN_HOST, port: int = BRAIN_PORT, timeout: float = 0.25) -> bool:
+    """Return True if the local HERMES brain WebSocket port accepts TCP connections."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def find_brain_python() -> str | None:
+    """Find a Python interpreter that can run `hermes.cli serve` (has httpx/websockets/PIL)."""
+    candidates = [sys.executable]
+    repo_venv = (
+        Path(__file__).resolve().parents[3]
+        / ".venv"
+        / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    )
+    if repo_venv.is_file():
+        candidates.append(str(repo_venv))
+    for exe in candidates:
+        if not exe or not Path(exe).exists():
+            continue
+        try:
+            res = subprocess.run(
+                [exe, "-c", "import httpx, websockets, PIL"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return exe
+        except Exception:
+            continue
+    return None
+
+
+def _current_os() -> str:
+    return "windows" if sys.platform == "win32" else "linux"
+
+
 def _is_wayland() -> bool:
+    if sys.platform == "win32":
+        return False
     return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+
+
+class _WinMMRecorder:
+    """Pure-stdlib Windows 16 kHz mono PCM16 mic capture using winmm.dll waveIn APIs."""
+
+    def __init__(self, sample_rate: int = SAMPLE_RATE, frame_bytes: int = FRAME_BYTES) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._frame_bytes = frame_bytes
+        self._closed = False
+        self._winmm = ctypes.WinDLL("winmm")
+
+        class WAVEFORMATEX(ctypes.Structure):
+            _fields_ = [
+                ("wFormatTag", wintypes.WORD),
+                ("nChannels", wintypes.WORD),
+                ("nSamplesPerSec", wintypes.DWORD),
+                ("nAvgBytesPerSec", wintypes.DWORD),
+                ("nBlockAlign", wintypes.WORD),
+                ("wBitsPerSample", wintypes.WORD),
+                ("cbSize", wintypes.WORD),
+            ]
+
+        class WAVEHDR(ctypes.Structure):
+            _fields_ = [
+                ("lpData", ctypes.c_char_p),
+                ("dwBufferLength", wintypes.DWORD),
+                ("dwBytesRecorded", wintypes.DWORD),
+                ("dwUser", ctypes.c_size_t),
+                ("dwFlags", wintypes.DWORD),
+                ("dwLoops", wintypes.DWORD),
+                ("lpNext", ctypes.c_void_p),
+                ("reserved", ctypes.c_size_t),
+            ]
+
+        self._WAVEHDR = WAVEHDR
+        wfx = WAVEFORMATEX(1, 1, sample_rate, sample_rate * 2, 2, 16, 0)
+        self._hwi = wintypes.HANDLE()
+        rc = self._winmm.waveInOpen(ctypes.byref(self._hwi), ctypes.c_uint(0xFFFFFFFF), ctypes.byref(wfx), 0, 0, 0)
+        if rc != 0:
+            raise OSError(f"winmm waveInOpen failed (code {rc})")
+        self._raw_bufs = [ctypes.create_string_buffer(frame_bytes) for _ in range(4)]
+        self._hdrs = []
+        for buf in self._raw_bufs:
+            hdr = WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+            hdr.dwBufferLength = frame_bytes
+            self._winmm.waveInPrepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._hdrs.append(hdr)
+        self._idx = 0
+        self._winmm.waveInStart(self._hwi)
+
+    def read(self, _n: int = FRAME_BYTES) -> bytes:
+        hdr_done = 0x00000001  # WHDR_DONE
+        while not self._closed:
+            hdr = self._hdrs[self._idx]
+            if hdr.dwFlags & hdr_done:
+                data = self._raw_bufs[self._idx].raw[: hdr.dwBytesRecorded]
+                hdr.dwBytesRecorded = 0
+                hdr.dwFlags &= ~hdr_done
+                self._winmm.waveInAddBuffer(self._hwi, self._ctypes.byref(hdr), self._ctypes.sizeof(hdr))
+                self._idx = (self._idx + 1) % len(self._hdrs)
+                if data:
+                    return data
+            time.sleep(0.015)
+        return b""
+
+    def terminate(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._winmm.waveInStop(self._hwi)
+            self._winmm.waveInReset(self._hwi)
+            for hdr in self._hdrs:
+                self._winmm.waveInUnprepareHeader(self._hwi, self._ctypes.byref(hdr), self._ctypes.sizeof(hdr))
+            self._winmm.waveInClose(self._hwi)
+        except Exception:
+            pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        self.terminate()
 
 
 def detect_recorder() -> tuple[str, list[str]] | None:
     """Return ``(tool_name, argv)`` for raw 16 kHz mono PCM16 capture on stdout."""
+    if sys.platform == "win32":
+        return ("winmm", [])
     if shutil.which("pw-record"):
         return (
             "pw-record",
@@ -97,20 +269,40 @@ def pcm_rms(frame: bytes) -> float:
     return math.sqrt(total / count)
 
 
-_APP_ALIASES: dict[str, tuple[str, ...]] = {
-    "browser": ("google-chrome", "chromium", "firefox", "brave-browser", "xdg-open"),
-    "chrome": ("google-chrome", "chromium", "chromium-browser"),
-    "firefox": ("firefox",),
-    "files": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
-    "filemanager": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
-    "explorer": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
-    "calculator": ("gnome-calculator", "kcalc", "galculator", "bc"),
-    "calc": ("gnome-calculator", "kcalc", "galculator"),
-    "terminal": ("gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "x-terminal-emulator"),
-    "vscode": ("code",),
-    "code": ("code",),
-    "settings": ("gnome-control-center", "systemsettings"),
-}
+if sys.platform == "win32":
+    _APP_ALIASES: dict[str, tuple[str, ...]] = {
+        "browser": ("msedge.exe", "chrome.exe", "brave.exe", "firefox.exe"),
+        "brave": ("brave.exe",),
+        "chrome": ("chrome.exe",),
+        "edge": ("msedge.exe",),
+        "firefox": ("firefox.exe",),
+        "files": ("explorer.exe",),
+        "filemanager": ("explorer.exe",),
+        "explorer": ("explorer.exe",),
+        "calculator": ("calc.exe",),
+        "calc": ("calc.exe",),
+        "notepad": ("notepad.exe",),
+        "terminal": ("wt.exe", "powershell.exe", "cmd.exe"),
+        "vscode": ("code.cmd", "code"),
+        "code": ("code.cmd", "code"),
+        "settings": ("ms-settings:",),
+    }
+else:
+    _APP_ALIASES = {
+        "browser": ("google-chrome", "brave-browser", "chromium", "firefox", "xdg-open"),
+        "brave": ("brave-browser", "brave", "brave-browser-stable"),
+        "chrome": ("google-chrome", "chromium", "chromium-browser"),
+        "firefox": ("firefox",),
+        "files": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+        "filemanager": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+        "explorer": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+        "calculator": ("gnome-calculator", "kcalc", "galculator", "bc"),
+        "calc": ("gnome-calculator", "kcalc", "galculator"),
+        "terminal": ("gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "x-terminal-emulator"),
+        "vscode": ("code",),
+        "code": ("code",),
+        "settings": ("gnome-control-center", "systemsettings"),
+    }
 
 _FOLDER_PREFIX_RE = re.compile(r"^(?:the|my|folder|directory|dir)\s+", re.IGNORECASE)
 _FOLDER_SUFFIX_RE = re.compile(r"\s+(?:folder|directory|dir)$", re.IGNORECASE)
@@ -223,10 +415,100 @@ def _resolve_open_target(target: str) -> tuple[str, str] | None:
     return None
 
 
+def _focus_existing_app(binary: str) -> bool:
+    """Bring an already-open window for ``binary`` to the front when possible."""
+    needle = Path(binary).stem.lower()
+    if not needle:
+        return False
+    if needle.endswith("-browser"):
+        needle = needle[:-8]
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32")
+            found: list[int] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(hwnd, _lp):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if needle in buf.value.lower():
+                    found.append(int(hwnd))
+                    return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if found:
+                hwnd = found[0]
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                return True
+        except Exception:
+            return False
+        return False
+
+    # Linux: focus existing X11 / XWayland window via wmctrl or xdotool
+    if shutil.which("wmctrl"):
+        try:
+            res = subprocess.run(
+                ["wmctrl", "-xa", needle],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+    xdotool = shutil.which("xdotool")
+    if xdotool:
+        for flag in ("--class", "--name"):
+            try:
+                res = subprocess.run(
+                    [xdotool, "search", "--onlyvisible", flag, needle],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                    text=True,
+                )
+                wids = [w.strip() for w in (res.stdout or "").splitlines() if w.strip()]
+                if wids:
+                    subprocess.run(
+                        [xdotool, "windowactivate", wids[-1]],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def _launch_resolved(kind: str, value: str) -> tuple[bool, str]:
     if kind == "bin":
+        if _focus_existing_app(value):
+            return True, f"focused {Path(value).stem}"
+        if sys.platform == "win32" and value.endswith(":"):
+            os.startfile(value)  # type: ignore[attr-defined]
+            return True, f"opened {value}"
         subprocess.Popen([value], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True, f"opened {value}"
+        return True, f"opened {Path(value).stem}"
+    if sys.platform == "win32":
+        os.startfile(value)  # type: ignore[attr-defined]
+        label = Path(value).name if kind == "path" else value
+        return True, f"opened {label or value}"
     if shutil.which("xdg-open"):
         subprocess.Popen(["xdg-open", value], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         label = Path(value).name if kind == "path" else value
@@ -252,10 +534,34 @@ def _list_top_folders() -> str:
     return ", ".join(names)
 
 
+def _send_windows_shortcut(combo: str) -> tuple[bool, str]:
+    from ..act.events import OSEvent
+    from ..act.windows import WindowsBackend
+
+    backend = WindowsBackend()
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    norm_map = {"ctrl": "control", "cmd": "command", "win": "super", "super": "command"}
+    keys = [norm_map.get(p, p) for p in parts]
+    for k in keys:
+        backend.post(OSEvent(kind="key_down", key=k))
+    for k in reversed(keys):
+        backend.post(OSEvent(kind="key_up", key=k))
+    return True, f"pressed {combo}"
+
+
+def _send_windows_scroll(dy: int) -> tuple[bool, str]:
+    from ..act.events import OSEvent
+    from ..act.windows import WindowsBackend
+
+    backend = WindowsBackend()
+    backend.post(OSEvent(kind="scroll", dy=dy))
+    return True, "scrolled"
+
+
 def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
-    """Best-effort execution of Tier 1 instant command lines on Linux."""
+    """Best-effort execution of Tier 1 instant command lines on Linux and Windows."""
     ran: list[str] = []
-    xdotool = shutil.which("xdotool")
+    xdotool = shutil.which("xdotool") if sys.platform != "win32" else None
     for line in lines:
         if line.startswith('open "') and line.endswith('"'):
             target = line[6:-1]
@@ -268,22 +574,31 @@ def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
             ran.append(msg)
         elif line.startswith("press "):
             combo = line[6:].strip()
-            if not xdotool:
+            if sys.platform == "win32":
+                ok, msg = _send_windows_shortcut(combo)
+                if not ok:
+                    return False, msg
+                ran.append(msg)
+            elif not xdotool:
                 return False, f"Install xdotool to send shortcut '{combo}'"
-            xkey = (
-                combo.replace("control+", "ctrl+")
-                .replace("command+", "super+")
-                .replace("cmd+", "super+")
-                .replace("return", "Return")
-            )
-            subprocess.Popen(
-                [xdotool, "key", "--clearmodifiers", xkey], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-            suffix = " (X11/XWayland windows only)" if _is_wayland() else ""
-            ran.append(f"pressed {combo}{suffix}")
+            else:
+                xkey = (
+                    combo.replace("control+", "ctrl+")
+                    .replace("command+", "super+")
+                    .replace("cmd+", "super+")
+                    .replace("return", "Return")
+                )
+                subprocess.Popen(
+                    [xdotool, "key", "--clearmodifiers", xkey], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                suffix = " (X11/XWayland windows only)" if _is_wayland() else ""
+                ran.append(f"pressed {combo}{suffix}")
         elif line.startswith("scroll "):
             parts = line.split()
-            if xdotool and len(parts) >= 5:
+            if len(parts) >= 5 and sys.platform == "win32":
+                ok, msg = _send_windows_scroll(int(parts[4]))
+                ran.append(msg)
+            elif xdotool and len(parts) >= 5:
                 dy = int(parts[4])
                 btn = "5" if dy > 0 else "4"
                 clicks = max(1, min(8, abs(dy) // 120))
@@ -633,19 +948,30 @@ class VoiceController:
         self,
         *,
         on_state: Callable[[str], None] | None = None,
+        on_toast: Callable[[str], None] | None = None,
         config_path=None,
     ) -> None:
         self._on_state = on_state
+        self._on_toast = on_toast
         self._config_path = config_path
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._proc: subprocess.Popen | None = None
+        self._proc: object | None = None
         self._active = False
         self._state = "idle"
         self._last_text = ""
         self._last_note = ""
         self._backend: str | None = None
+
+    def _emit_toast(self, message: str) -> None:
+        text = (message or "").strip()
+        if not text or self._on_toast is None:
+            return
+        try:
+            self._on_toast(text)
+        except Exception:
+            pass
 
     def _set_state(self, state: str, note: str | None = None, text: str | None = None) -> None:
         with self._lock:
@@ -670,6 +996,7 @@ class VoiceController:
                 "last_text": self._last_text,
                 "last_note": self._last_note,
                 "backend": self._backend,
+                "brain_running": check_brain_running(),
             }
 
     def start(self) -> None:
@@ -697,11 +1024,11 @@ class VoiceController:
             self._proc = None
         if proc is not None:
             try:
-                proc.terminate()
-                proc.wait(timeout=1.0)
+                proc.terminate()  # type: ignore[union-attr]
+                proc.wait(timeout=1.0)  # type: ignore[union-attr]
             except Exception:
                 try:
-                    proc.kill()
+                    proc.kill()  # type: ignore[union-attr]
                 except Exception:
                     pass
         self._set_state("idle", note="Voice paused")
@@ -717,12 +1044,19 @@ class VoiceController:
         tool, argv = rec
         self._set_state("listening", note=f"Listening via {tool}")
         try:
-            proc = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-            )
+            if tool == "winmm":
+                reader = _WinMMRecorder()
+                proc: object = reader
+                stdout: object = reader
+            else:
+                popen = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+                proc = popen
+                stdout = popen.stdout
             with self._lock:
                 self._proc = proc
         except OSError as exc:
@@ -731,7 +1065,6 @@ class VoiceController:
             self._set_state("error", note=f"Could not start {tool}: {exc}")
             return
 
-        stdout = proc.stdout
         if stdout is None:
             return
 
@@ -743,7 +1076,7 @@ class VoiceController:
 
         try:
             while not self._stop_event.is_set():
-                chunk = stdout.read(FRAME_BYTES)
+                chunk = stdout.read(FRAME_BYTES)  # type: ignore[union-attr]
                 if not chunk:
                     _log(f"voice recorder {tool} EOF")
                     break
@@ -780,7 +1113,7 @@ class VoiceController:
                         peak_rms = 0.0
         finally:
             try:
-                proc.terminate()
+                proc.terminate()  # type: ignore[union-attr]
             except Exception:
                 pass
             with self._lock:
@@ -792,7 +1125,7 @@ class VoiceController:
 
     def _dispatch_command(self, text: str, cfg: Config) -> tuple[bool, str]:
         """Run Tier 1 instant matching first; in Tier 2/3 fall back to LLM action planning."""
-        intent = instant.match(text, platform="linux", app=None)
+        intent = instant.match(text, platform=_current_os(), app=None)
         if intent is not None:
             try:
                 lines = instant.plan(intent, 1280, 720, (640, 360))
@@ -840,6 +1173,7 @@ class VoiceController:
                 self._set_state("listening")
             return
 
+        # Always log everything heard to desktop.log (shown in Settings Activity Log).
         _log(f"voice heard (tier {cfg.tier}): {text!r}")
         self._set_state("working", text=text, note=f"Heard: {text}")
         ok, note = self._dispatch_command(text, cfg)
@@ -849,6 +1183,9 @@ class VoiceController:
                 self._set_state("listening")
             return
         self._set_state("done" if ok else "error", note=note, text=text)
+        # Hovering logo toast ONLY shows valid commands that are executing / executed.
+        if ok and note:
+            self._emit_toast(note)
         time.sleep(1.5)
         if not self._stop_event.is_set():
             self._set_state("listening")

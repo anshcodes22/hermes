@@ -29,6 +29,9 @@ cat > "$PKG/usr/bin/hermes-desktop" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 export PYTHONPATH="/usr/lib/hermes${PYTHONPATH:+:$PYTHONPATH}"
+if [ -n "${DISPLAY:-}" ] && [ -z "${GDK_BACKEND:-}" ]; then
+  export GDK_BACKEND="x11"
+fi
 exec python3 -m hermes.cli desktop "$@"
 EOF
 chmod 0755 "$PKG/usr/bin/hermes-desktop"

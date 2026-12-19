@@ -1,18 +1,23 @@
 """Always-on-top hovering HERMES logo with sideways Settings/Exit drawer.
 
-Runs on Linux with GTK 3 (and native WebKit2 when available for Setup/Settings).
-No extra pip dependencies are required — uses system python3-gi, gir1.2-gtk-3.0,
-and optionally gir1.2-webkit2-4.1.
+Runs natively on both Linux (GTK 3 + optional WebKit2) and Windows (stdlib
+tkinter, always-on-top overlay). No extra pip dependencies are required.
 
-Behavior:
-- Always hovers on top as the compact black-on-white HERMES symbol pill
-  (no text wordmark) with animated coral pulse rings reflecting voice state.
-- Drag anywhere on screen to reposition (native `begin_move_drag` on Wayland/X11).
-- Click the logo to open a compact sideways drawer with ONLY two buttons:
+Behavior (both Linux and Windows):
+- Always hovers on top of other apps as the compact black-on-white HERMES symbol
+  pill (no text wordmark) with animated coral pulse rings reflecting voice state.
+- On Ubuntu GNOME Wayland, defaults ``GDK_BACKEND=x11`` (when ``DISPLAY`` is
+  available and not overridden) so XWayland honors ``set_keep_above(True)`` and
+  the logo stays visible above Brave and other apps.
+- Drag anywhere on screen to reposition.
+- Click the logo to open a sideways drawer with ONLY two enlarged buttons:
   Settings (with a red/coral dot badge when an update is available) and Exit.
 - Right-click the logo for a fallback menu (Settings / Exit).
-- Briefly shows a subtle floating toast above the logo when voice hears a
-  command, completes it, or hits an error.
+- Briefly shows a floating text box above the logo ONLY when a valid command is
+  executed (never for random chatter, silence, or "Transcribing…").
+- Automatically starts the local HERMES brain (ws://127.0.0.1:8765/v1/session)
+  when a Python runtime with brain dependencies is available and port 8765 is
+  not already running, and stops it cleanly on Exit.
 - Checks GitHub Releases in the background on startup and hourly.
 - On first launch (before ``setup_complete = true``), automatically opens the
   first-run Setup Wizard asking for AI provider, API key (auto-saved to
@@ -22,17 +27,73 @@ Behavior:
 from __future__ import annotations
 
 import math
+import os
+import subprocess
+import sys
 import threading
 import webbrowser
 from pathlib import Path
 
 from ..config import CONFIG_PATHS, load_config, load_credentials
 from . import SYMBOL_PATH, _effective_repo, _open_window, check_latest_release, create_server
-from .voice import VoiceController, _is_wayland, _log
+from .voice import (
+    BRAIN_HOST,
+    BRAIN_PORT,
+    VoiceController,
+    _is_wayland,
+    _log,
+    check_brain_running,
+    find_brain_python,
+)
 
 ICON_SIZE = 54
 CANVAS_SIZE = 86  # room for animated concentric pulse rings around the logo
 UPDATE_CHECK_INTERVAL_SEC = 3600
+
+
+def _start_managed_brain() -> subprocess.Popen | None:
+    """Start the local HERMES brain server in the background if not already running."""
+    if check_brain_running(BRAIN_HOST, BRAIN_PORT):
+        _log(f"brain already running on {BRAIN_HOST}:{BRAIN_PORT}")
+        return None
+    py = find_brain_python()
+    if py is None:
+        _log("brain runtime deps (httpx/websockets/PIL) not found in this Python; running standalone voice mode")
+        return None
+    try:
+        env = os.environ.copy()
+        repo_src = Path(__file__).resolve().parents[2]
+        if repo_src.is_dir():
+            prev = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{prev}" if prev else str(repo_src)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc = subprocess.Popen(
+            [py, "-m", "hermes.cli", "serve", "--host", BRAIN_HOST, "--port", str(BRAIN_PORT), "--only-named-hosted"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            creationflags=flags,
+        )
+        _log(f"brain started pid={proc.pid} python={py}")
+        return proc
+    except Exception as exc:
+        _log(f"brain start failed: {exc}")
+        return None
+
+
+def _stop_managed_brain(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    _log("brain stopped")
 
 
 def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
@@ -66,7 +127,13 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     cfg_path = Path(config_path).expanduser() if config_path else CONFIG_PATHS[0]
     cfg = load_config(cfg_path if cfg_path.exists() else None)
     wayland = _is_wayland()
-    _log(f"desktop start wayland={wayland} webkit={has_webkit} tier={cfg.tier} setup_complete={cfg.setup_complete}")
+    backend_name = os.environ.get("GDK_BACKEND", "auto")
+    _log(
+        f"desktop start os=linux backend={backend_name} wayland={wayland} "
+        f"webkit={has_webkit} tier={cfg.tier} setup_complete={cfg.setup_complete}"
+    )
+
+    brain_proc = _start_managed_brain()
 
     state_holder: dict[str, object] = {
         "voice": "idle",
@@ -75,12 +142,9 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         "update_available": False,
         "update_tag": "",
         "toast_timer": 0,
-        "last_toast": "",
     }
     win_holder: dict[str, object] = {"panel": None, "webview": None, "view": None}
     stop_updates = threading.Event()
-
-    voice_ref: dict[str, VoiceController | None] = {"v": None}
     widgets: dict[str, object] = {}
 
     def sync_window_size() -> None:
@@ -92,13 +156,13 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
             except Exception:
                 pass
 
-    def show_toast(message: str, *, is_error: bool = False, duration_ms: int = 3400) -> None:
+    def show_toast(message: str, duration_ms: int = 3400) -> bool:
         lbl = widgets.get("toast_label")
         if lbl is None:
-            return
+            return False
         text = (message or "").strip()
         if not text:
-            return
+            return False
         if len(text) > 72:
             text = text[:69] + "…"
         old_timer = int(state_holder.get("toast_timer") or 0)
@@ -108,11 +172,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
             except Exception:
                 pass
             state_holder["toast_timer"] = 0
-        ctx = lbl.get_style_context()
-        if is_error:
-            ctx.add_class("hermes-toast-err")
-        else:
-            ctx.remove_class("hermes-toast-err")
         lbl.set_text(text)
         lbl.set_visible(True)
         sync_window_size()
@@ -124,6 +183,7 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
             return False
 
         state_holder["toast_timer"] = GLib.timeout_add(duration_ms, _hide_toast)
+        return False
 
     def apply_update_badge(available: bool, tag: str) -> bool:
         state_holder["update_available"] = bool(available)
@@ -149,18 +209,12 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
 
     def on_voice_state(st: str) -> None:
         state_holder["voice"] = st
-        vc = voice_ref["v"]
-        if vc is None:
-            return
-        info = vc.status()
-        note = str(info.get("last_note") or "").strip()
-        if st in ("error", "done", "working") and note and note != state_holder["last_toast"]:
-            state_holder["last_toast"] = note
-            err_flag = st == "error"
-            GLib.idle_add(lambda m=note, e=err_flag: (show_toast(m, is_error=e), False)[1])
 
-    voice = VoiceController(on_state=on_voice_state, config_path=cfg_path)
-    voice_ref["v"] = voice
+    # Hovering logo toast ONLY fires for valid executed commands (never chatter or noise).
+    def on_command_toast(msg: str) -> None:
+        GLib.idle_add(show_toast, msg)
+
+    voice = VoiceController(on_state=on_voice_state, on_toast=on_command_toast, config_path=cfg_path)
 
     def start_voice_after_setup() -> None:
         voice.start()
@@ -192,8 +246,7 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
             if stop_updates.wait(UPDATE_CHECK_INTERVAL_SEC):
                 return
 
-    upd_thread = threading.Thread(target=_update_checker_loop, daemon=True, name="hermes-update-check")
-    upd_thread.start()
+    threading.Thread(target=_update_checker_loop, daemon=True, name="hermes-update-check").start()
 
     # Load crisp black-on-white symbol-only logo pixbuf for the hovering widget
     logo_buf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(SYMBOL_PATH), ICON_SIZE - 8, ICON_SIZE - 8, True)
@@ -220,7 +273,7 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
                 win_holder["view"] = None
         panel = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         panel.set_title("HERMES Setup" if view == "setup" else "HERMES Settings")
-        panel.set_default_size(540, 690 if view == "setup" else 720)
+        panel.set_default_size(560, 720 if view == "setup" else 760)
         panel.set_position(Gtk.WindowPosition.CENTER)
         panel.set_icon_from_file(str(SYMBOL_PATH))
         wv = WebKit2.WebView()
@@ -238,45 +291,40 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         win_holder["webview"] = wv
         win_holder["view"] = view
 
-    # ==================== FLOATING HOVERING LOGO + SIDEWAYS DRAWER ====================
+    # ==================== FLOATING HOVERING LOGO + ENLARGED SIDEWAYS DRAWER ====================
     css = Gtk.CssProvider()
     css.load_from_data(
         b"""
         window.hermes-float { background-color: transparent; }
         box.hermes-drawer {
             background-color: rgba(24, 26, 32, 0.96);
-            border: 1px solid rgba(255, 255, 255, 0.16);
+            border: 1px solid rgba(255, 255, 255, 0.18);
             border-radius: 999px;
-            padding: 4px 6px;
-            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+            padding: 6px 8px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
         }
         button.hermes-drawer-btn {
             background: transparent;
             background-image: none;
             border: 0;
             border-radius: 999px;
-            color: #f3f4f6;
-            padding: 5px 10px;
-            font-size: 13px;
-            font-weight: 600;
-            min-height: 26px;
-            min-width: 28px;
-        }
-        button.hermes-drawer-btn:hover { background-color: rgba(255, 255, 255, 0.16); }
-        button.hermes-exit-btn:hover { background-color: rgba(239, 68, 68, 0.88); color: #ffffff; }
-        label.hermes-toast {
-            background-color: rgba(20, 22, 28, 0.92);
             color: #f9fafb;
-            border: 1px solid rgba(255, 255, 255, 0.14);
-            border-radius: 10px;
-            padding: 4px 9px;
-            font-size: 11px;
-            font-weight: 500;
+            padding: 6px 13px;
+            font-size: 18px;
+            font-weight: 700;
+            min-height: 38px;
+            min-width: 40px;
         }
-        label.hermes-toast-err {
-            background-color: rgba(127, 29, 29, 0.94);
-            border-color: rgba(248, 113, 113, 0.5);
-            color: #fef2f2;
+        button.hermes-drawer-btn:hover { background-color: rgba(255, 255, 255, 0.18); }
+        button.hermes-exit-btn:hover { background-color: rgba(239, 68, 68, 0.90); color: #ffffff; }
+        label.hermes-toast {
+            background-color: rgba(20, 22, 28, 0.94);
+            color: #f9fafb;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            border-radius: 10px;
+            padding: 5px 10px;
+            font-size: 12px;
+            font-weight: 600;
         }
         """
     )
@@ -329,12 +377,14 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     hbox.set_halign(Gtk.Align.END)
     vbox.pack_start(hbox, False, False, 0)
 
-    # Compact sideways drawer: ONLY Settings (with update dot badge) and Exit buttons
-    drawer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+    # Compact sideways drawer: ONLY enlarged Settings (with update dot badge) and Exit buttons
+    drawer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     drawer.get_style_context().add_class("hermes-drawer")
     drawer.set_valign(Gtk.Align.CENTER)
     drawer.set_no_show_all(True)
     drawer.set_visible(False)
+
+    is_x11_gdk = type(Gdk.Display.get_default()).__name__ == "X11Display"
 
     def set_drawer_open(want_open: bool) -> None:
         cur = bool(state_holder["drawer_open"])
@@ -343,8 +393,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         state_holder["drawer_open"] = want_open
         wx, wy = win.get_position()
         if want_open:
-            # Must clear no_show_all before show_all(), otherwise GTK3 skips children
-            # and leaves both buttons hidden (0x0 drawer).
             drawer.set_no_show_all(False)
             drawer.show_all()
             drawer.set_visible(True)
@@ -352,14 +400,14 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
             if badge is not None:
                 badge.set_visible(bool(state_holder["update_available"]))
             sync_window_size()
-            if not wayland:
+            if is_x11_gdk:
                 nat_w = drawer.get_preferred_width()[1] + 6
                 win.move(max(0, wx - nat_w), wy)
         else:
             nat_w = drawer.get_preferred_width()[1] + 6
             drawer.set_visible(False)
             sync_window_size()
-            if not wayland:
+            if is_x11_gdk:
                 win.move(wx + nat_w, wy)
         _log(f"drawer open={want_open} pref_w={drawer.get_preferred_width()[1]}")
 
@@ -371,11 +419,11 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     settings_overlay.add(btn_settings)
 
     update_badge = Gtk.DrawingArea()
-    update_badge.set_size_request(10, 10)
+    update_badge.set_size_request(12, 12)
     update_badge.set_halign(Gtk.Align.END)
     update_badge.set_valign(Gtk.Align.START)
-    update_badge.set_margin_top(2)
-    update_badge.set_margin_end(2)
+    update_badge.set_margin_top(3)
+    update_badge.set_margin_end(4)
     update_badge.set_no_show_all(True)
     update_badge.set_visible(False)
 
@@ -383,11 +431,11 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         if not state_holder["update_available"]:
             return False
         cr.set_source_rgba(0.98, 0.28, 0.22, 1.0)
-        cr.arc(5, 5, 4.0, 0, 2 * math.pi)
+        cr.arc(6, 6, 4.8, 0, 2 * math.pi)
         cr.fill()
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.92)
-        cr.set_line_width(1.1)
-        cr.arc(5, 5, 4.0, 0, 2 * math.pi)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.94)
+        cr.set_line_width(1.2)
+        cr.arc(6, 6, 4.8, 0, 2 * math.pi)
         cr.stroke()
         return False
 
@@ -406,6 +454,7 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     def do_exit(_b=None) -> None:
         stop_updates.set()
         voice.stop()
+        _stop_managed_brain(brain_proc)
         try:
             server.shutdown()
             server.server_close()
@@ -430,7 +479,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         st = str(state_holder["voice"])
         phase = float(state_holder["phase"])
 
-        # Animated concentric rings matching assets/hermes-app-states-dark.png
         if st == "listening":
             for k in (0.0, 0.5):
                 p = (phase + k) % 1.0
@@ -462,7 +510,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
             cr.arc(cx, cy, ICON_SIZE / 2.0 + 3.0, 0, 2 * math.pi)
             cr.stroke()
 
-        # Draw crisp rounded white pill behind symbol logo
         rad = ICON_SIZE / 2.0
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
         cr.arc(cx, cy, rad, 0, 2 * math.pi)
@@ -472,7 +519,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         cr.arc(cx, cy, rad, 0, 2 * math.pi)
         cr.stroke()
 
-        # Draw symbol-only HERMES logo centered
         lw = logo_buf.get_width()
         lh = logo_buf.get_height()
         Gdk.cairo_set_source_pixbuf(cr, logo_buf, cx - lw / 2.0, cy - lh / 2.0)
@@ -481,7 +527,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
 
     area.connect("draw", draw_logo)
 
-    # Drawer sits directly to the left of the hovering logo
     hbox.pack_start(drawer, False, False, 0)
     hbox.pack_start(area, False, False, 0)
 
@@ -497,7 +542,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         menu.show_all()
         menu.popup_at_pointer(ev)
 
-    # Drag vs click handling (uses begin_move_drag for native Wayland & X11 support)
     drag = {"active": False, "moved": False, "start_x": 0.0, "start_y": 0.0}
 
     def on_press(_w, ev):
@@ -545,7 +589,6 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
 
     GLib.timeout_add(45, tick)
 
-    # Initial placement near bottom-right corner (compositor may override on Wayland)
     display = Gdk.Display.get_default()
     mon = display.get_primary_monitor() or display.get_monitor(0)
     if mon is not None:
@@ -565,31 +608,328 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     finally:
         stop_updates.set()
         voice.stop()
+        _stop_managed_brain(brain_proc)
+    return 0
+
+
+def _run_tk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
+    """Native always-on-top hovering HERMES logo + drawer on Windows via stdlib tkinter."""
+    import tkinter as tk
+
+    load_credentials()
+    cfg_path = Path(config_path).expanduser() if config_path else CONFIG_PATHS[0]
+    cfg = load_config(cfg_path if cfg_path.exists() else None)
+    _log(f"desktop start os=windows backend=tkinter tier={cfg.tier} setup_complete={cfg.setup_complete}")
+
+    brain_proc = _start_managed_brain()
+    stop_updates = threading.Event()
+    state_holder: dict[str, object] = {
+        "voice": "idle",
+        "phase": 0.0,
+        "drawer_open": False,
+        "update_available": False,
+        "update_tag": "",
+        "toast_after": None,
+    }
+
+    trans_color = "#010203"
+    root = tk.Tk()
+    root.title("HERMES")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.configure(bg=trans_color)
+    try:
+        root.wm_attributes("-transparentcolor", trans_color)
+    except tk.TclError:
+        pass
+
+    toast_var = tk.StringVar(value="")
+    toast_lbl = tk.Label(
+        root,
+        textvariable=toast_var,
+        bg="#181a20",
+        fg="#f9fafb",
+        font=("Segoe UI", 9, "bold"),
+        padx=10,
+        pady=5,
+        wraplength=240,
+        relief="solid",
+        bd=1,
+    )
+
+    row = tk.Frame(root, bg=trans_color)
+    row.pack(anchor="e")
+
+    drawer = tk.Frame(row, bg="#181a20", padx=8, pady=6, highlightthickness=1, highlightbackground="#3a3d45")
+
+    def show_toast(msg: str) -> None:
+        text = (msg or "").strip()
+        if not text:
+            return
+        if len(text) > 72:
+            text = text[:69] + "…"
+        if state_holder["toast_after"] is not None:
+            try:
+                root.after_cancel(state_holder["toast_after"])
+            except Exception:
+                pass
+        toast_var.set(text)
+        toast_lbl.pack(before=row, anchor="e", pady=(0, 4))
+        state_holder["toast_after"] = root.after(3400, lambda: toast_lbl.pack_forget())
+
+    def on_voice_state(st: str) -> None:
+        state_holder["voice"] = st
+
+    # Hovering logo toast ONLY fires for valid executed commands (never chatter or noise).
+    def on_command_toast(msg: str) -> None:
+        root.after(0, lambda m=msg: show_toast(m))
+
+    voice = VoiceController(on_state=on_voice_state, on_toast=on_command_toast, config_path=cfg_path)
+
+    def apply_update_badge(available: bool, tag: str) -> None:
+        state_holder["update_available"] = bool(available)
+        state_holder["update_tag"] = tag or ""
+        badge_canvas.delete("all")
+        if available:
+            badge_canvas.create_oval(1, 1, 11, 11, fill="#fa4738", outline="#ffffff", width=1.2)
+            badge_canvas.place(relx=1.0, rely=0.0, anchor="ne", x=-2, y=2)
+        else:
+            badge_canvas.place_forget()
+
+    def on_update_status(available: bool, tag: str) -> None:
+        root.after(0, lambda a=bool(available), t=str(tag or ""): apply_update_badge(a, t))
+
+    server, base_url, token = create_server(
+        port=port,
+        config_path=cfg_path,
+        voice_controller=voice,
+        on_setup_done=voice.start,
+        on_update_status=on_update_status,
+    )
+    server_url_root = base_url.split("/#token=", 1)[0]
+    threading.Thread(target=server.serve_forever, daemon=True, name="hermes-ui-http").start()
+
+    def open_panel(view: str) -> None:
+        target_url = f"{server_url_root}/?view={view}#token={token}"
+        _log(f"open_panel view={view} browser=window")
+        _open_window(target_url)
+
+    def toggle_drawer(want: bool | None = None) -> None:
+        target = (not bool(state_holder["drawer_open"])) if want is None else want
+        if target == bool(state_holder["drawer_open"]):
+            return
+        state_holder["drawer_open"] = target
+        if target:
+            drawer.pack(side="left", before=canvas, padx=(0, 6))
+        else:
+            drawer.pack_forget()
+        _log(f"drawer open={target}")
+
+    def do_exit() -> None:
+        stop_updates.set()
+        voice.stop()
+        _stop_managed_brain(brain_proc)
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        root.destroy()
+
+    settings_wrap = tk.Frame(drawer, bg="#181a20")
+    settings_wrap.pack(side="left", padx=(0, 4))
+    btn_settings = tk.Button(
+        settings_wrap,
+        text="⚙",
+        command=lambda: (toggle_drawer(False), open_panel("settings")),
+        bg="#181a20",
+        fg="#f9fafb",
+        activebackground="#323640",
+        activeforeground="#ffffff",
+        relief="flat",
+        bd=0,
+        font=("Segoe UI Symbol", 15, "bold"),
+        width=3,
+        cursor="hand2",
+    )
+    btn_settings.pack(ipadx=4, ipady=2)
+
+    badge_canvas = tk.Canvas(settings_wrap, width=12, height=12, bg="#181a20", highlightthickness=0)
+
+    btn_exit = tk.Button(
+        drawer,
+        text="✕",
+        command=do_exit,
+        bg="#181a20",
+        fg="#f9fafb",
+        activebackground="#ef4444",
+        activeforeground="#ffffff",
+        relief="flat",
+        bd=0,
+        font=("Segoe UI", 14, "bold"),
+        width=3,
+        cursor="hand2",
+    )
+    btn_exit.pack(side="left", ipadx=4, ipady=2)
+
+    canvas = tk.Canvas(root, width=CANVAS_SIZE, height=CANVAS_SIZE, bg=trans_color, highlightthickness=0)
+    canvas.pack(side="right")
+
+    logo_img = None
+    try:
+        from PIL import Image, ImageTk  # type: ignore
+
+        pil_im = Image.open(SYMBOL_PATH).convert("RGBA").resize((ICON_SIZE - 8, ICON_SIZE - 8))
+        logo_img = ImageTk.PhotoImage(pil_im)
+    except Exception:
+        try:
+            raw_img = tk.PhotoImage(file=str(SYMBOL_PATH))
+            scale = max(1, raw_img.width() // (ICON_SIZE - 8))
+            logo_img = raw_img.subsample(scale, scale)
+        except Exception:
+            logo_img = None
+
+    def draw_logo() -> None:
+        canvas.delete("all")
+        cx = cy = CANVAS_SIZE / 2.0
+        st = str(state_holder["voice"])
+        phase = float(state_holder["phase"])
+        rad = ICON_SIZE / 2.0
+        ring_color = "#ff6b35"
+        if st == "listening":
+            r = rad + 3 + (phase * 12)
+            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring_color, width=2.5)
+        elif st in ("thinking", "working"):
+            canvas.create_arc(
+                cx - rad - 5,
+                cy - rad - 5,
+                cx + rad + 5,
+                cy + rad + 5,
+                start=phase * 360,
+                extent=190,
+                style="arc",
+                outline="#ff7a3c",
+                width=3,
+            )
+        elif st == "done":
+            canvas.create_oval(cx - rad - 4, cy - rad - 4, cx + rad + 4, cy + rad + 4, outline="#22c55e", width=3)
+        elif st == "error":
+            canvas.create_oval(cx - rad - 4, cy - rad - 4, cx + rad + 4, cy + rad + 4, outline="#ef4444", width=3)
+        else:
+            canvas.create_oval(cx - rad - 3, cy - rad - 3, cx + rad + 3, cy + rad + 3, outline="#ff6b35", width=1.8)
+
+        canvas.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill="#ffffff", outline="#d0d7de", width=1.2)
+        if logo_img is not None:
+            canvas.create_image(cx, cy, image=logo_img)
+        else:
+            canvas.create_text(cx, cy, text="H", fill="#111827", font=("Segoe UI", 18, "bold"))
+        state_holder["phase"] = (phase + 0.04) % 1.0
+        root.after(45, draw_logo)
+
+    drag = {"x": 0, "y": 0, "moved": False}
+
+    def on_down(ev) -> None:
+        drag["x"] = ev.x_root
+        drag["y"] = ev.y_root
+        drag["moved"] = False
+
+    def on_move(ev) -> None:
+        dx = ev.x_root - drag["x"]
+        dy = ev.y_root - drag["y"]
+        if abs(dx) > 4 or abs(dy) > 4:
+            drag["moved"] = True
+        if drag["moved"]:
+            root.geometry(f"+{root.winfo_x() + dx}+{root.winfo_y() + dy}")
+            drag["x"] = ev.x_root
+            drag["y"] = ev.y_root
+
+    def on_up(_ev) -> None:
+        if not drag["moved"]:
+            toggle_drawer()
+
+    def on_right_click(ev) -> None:
+        menu = tk.Menu(root, tearoff=0)
+        lbl = "Settings (Update available)" if state_holder["update_available"] else "Settings"
+        menu.add_command(label=lbl, command=lambda: open_panel("settings"))
+        menu.add_command(label="Exit", command=do_exit)
+        menu.tk_popup(ev.x_root, ev.y_root)
+
+    canvas.bind("<ButtonPress-1>", on_down)
+    canvas.bind("<B1-Motion>", on_move)
+    canvas.bind("<ButtonRelease-1>", on_up)
+    canvas.bind("<Button-3>", on_right_click)
+
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    root.geometry(f"+{max(0, sw - CANVAS_SIZE - 28)}+{max(0, sh - CANVAS_SIZE - 90)}")
+
+    def _update_checker_loop() -> None:
+        if stop_updates.wait(2.0):
+            return
+        while not stop_updates.is_set():
+            try:
+                cur_cfg = load_config(cfg_path if cfg_path.exists() else None)
+                info = check_latest_release(_effective_repo(cur_cfg))
+                if info.get("ok"):
+                    on_update_status(bool(info.get("update_available")), str(info.get("latest_tag") or ""))
+            except Exception as exc:
+                _log(f"background update check failed: {exc}")
+            if stop_updates.wait(UPDATE_CHECK_INTERVAL_SEC):
+                return
+
+    threading.Thread(target=_update_checker_loop, daemon=True, name="hermes-update-check").start()
+    draw_logo()
+
+    if not cfg.setup_complete:
+        open_panel("setup")
+    else:
+        voice.start()
+
+    try:
+        root.mainloop()
+    finally:
+        stop_updates.set()
+        voice.stop()
+        _stop_managed_brain(brain_proc)
     return 0
 
 
 def launch_desktop(*, port: int = 0, config_path: str | Path | None = None) -> int:
-    """Launch the floating HERMES logo + Setup/Settings UI + voice listener."""
+    """Launch the floating HERMES logo + brain + Setup/Settings UI + voice listener."""
     cfg_path = Path(config_path).expanduser() if config_path else CONFIG_PATHS[0]
-    try:
-        return _run_gtk_desktop(port=port, config_path=cfg_path)
-    except Exception as exc:
-        _log(f"GTK floating overlay unavailable: {exc}")
-        print(f"GTK floating overlay unavailable ({exc}); opening desktop UI.", flush=True)
-        load_credentials()
-        voice = VoiceController(config_path=cfg_path)
-        cfg = load_config(cfg_path if cfg_path.exists() else None)
-        if cfg.setup_complete:
-            voice.start()
-        server, url, _tok = create_server(
-            port=port, config_path=cfg_path, voice_controller=voice, on_setup_done=voice.start
-        )
-        webbrowser.open(url)
+    if sys.platform == "win32":
         try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            voice.stop()
-            server.server_close()
-        return 0
+            return _run_tk_desktop(port=port, config_path=cfg_path)
+        except Exception as exc:
+            _log(f"Windows floating overlay unavailable: {exc}")
+            print(f"Floating overlay unavailable ({exc}); opening desktop UI.", flush=True)
+    else:
+        # On Ubuntu GNOME Wayland, native Wayland ignores set_keep_above(True);
+        # XWayland (GDK_BACKEND=x11) honors Always on Top cleanly when DISPLAY exists.
+        if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and "GDK_BACKEND" not in os.environ:
+            os.environ["GDK_BACKEND"] = "x11"
+        try:
+            return _run_gtk_desktop(port=port, config_path=cfg_path)
+        except Exception as exc:
+            _log(f"GTK floating overlay unavailable: {exc}")
+            print(f"GTK floating overlay unavailable ({exc}); opening desktop UI.", flush=True)
+
+    load_credentials()
+    brain_proc = _start_managed_brain()
+    voice = VoiceController(config_path=cfg_path)
+    cfg = load_config(cfg_path if cfg_path.exists() else None)
+    if cfg.setup_complete:
+        voice.start()
+    server, url, _tok = create_server(
+        port=port, config_path=cfg_path, voice_controller=voice, on_setup_done=voice.start
+    )
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        voice.stop()
+        _stop_managed_brain(brain_proc)
+        server.server_close()
+    return 0

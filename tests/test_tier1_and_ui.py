@@ -368,6 +368,11 @@ def test_ui_html_and_shortcut_icon_assets():
     assert "appearance: none" in html
     assert 'id="btnInstallUpdate"' in html
     assert 'id="btnOpenSetup"' in html
+    assert 'id="setRepo"' not in html
+    assert "Updates Repository" not in html
+    assert 'id="tierMatrix"' in html
+    assert 'id="logBox"' in html
+    assert 'id="brainBadge"' in html
     assert "gemini-3.5-flash-lite" in html
     assert "gemini-2.5-flash" not in html
     assert SYMBOL_PATH.is_file()
@@ -380,6 +385,76 @@ def test_ui_html_and_shortcut_icon_assets():
     # Corners must be completely transparent (black symbol only, no white box)
     assert img.getpixel((0, 0))[3] == 0
     assert img.getpixel((img.width - 1, 0))[3] == 0
+
+
+def test_log_entries_toast_rule_and_focus_existing(tmp_path, monkeypatch):
+    from hermes.ui import voice
+
+    # Log file parses heard / executed / ignored / error entries (newest first)
+    log_file = tmp_path / "desktop.log"
+    monkeypatch.setattr(voice, "LOG_PATH", log_file)
+    voice._log("voice heard (tier 2): 'random chatter'")
+    voice._log("voice ignored non-command chatter")
+    voice._log("voice heard (tier 2): 'open brave'")
+    voice._log("voice[done] focused brave")
+    entries = voice.read_log_entries(limit=10)
+    assert [e["kind"] for e in entries] == ["executed", "heard", "ignored", "heard"]
+
+    # _launch_resolved focuses existing window before spawning a new process
+    spawned = []
+    monkeypatch.setattr(voice, "_focus_existing_app", lambda b: True)
+    monkeypatch.setattr(voice.subprocess, "Popen", lambda *a, **kw: spawned.append(a))
+    ok, msg = voice._launch_resolved("bin", "brave-browser")
+    assert ok is True and "focused" in msg and spawned == []
+
+    # Hovering logo toast ONLY fires for valid executed commands (never ignored chatter)
+    toasts: list[str] = []
+    vc = voice.VoiceController(on_toast=toasts.append)
+    monkeypatch.setattr(voice, "load_credentials", lambda: None)
+    monkeypatch.setattr(voice, "load_config", lambda _p=None: Config(tier=2))
+    monkeypatch.setattr(voice, "_effective_stt_spec", lambda _c: "gemini:gemini-3.5-flash-lite")
+    monkeypatch.setattr(voice.time, "sleep", lambda _s: None)
+
+    monkeypatch.setattr(voice, "_transcribe_pcm", lambda *_a: "blah blah")
+    monkeypatch.setattr(vc, "_dispatch_command", lambda _t, _c: (True, ""))
+    vc._handle_utterance(b"\x00" * 3200)
+    assert toasts == []
+
+    monkeypatch.setattr(voice, "_transcribe_pcm", lambda *_a: "open brave")
+    monkeypatch.setattr(vc, "_dispatch_command", lambda _t, _c: (True, "focused brave"))
+    vc._handle_utterance(b"\x00" * 3200)
+    assert toasts == ["focused brave"]
+
+
+def test_api_log_and_windows_launcher(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from hermes.ui import voice
+
+    log_file = tmp_path / "desktop.log"
+    monkeypatch.setattr(voice, "LOG_PATH", log_file)
+    voice._log("voice heard (tier 2): 'open downloads'")
+    voice._log("voice[done] opened Downloads")
+
+    cfg_path = tmp_path / "config.toml"
+    server, url, token = create_server(port=0, config_path=cfg_path)
+    base = url.split("/#", 1)[0]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(f"{base}/api/log", headers={"X-Hermes-Token": token})
+        data = json.loads(urllib.request.urlopen(req, timeout=3).read())
+        assert data["ok"] is True
+        assert len(data["entries"]) == 2
+        assert data["entries"][0]["kind"] == "executed"
+        assert data["entries"][1]["kind"] == "heard"
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=3)
+
+    cmd_path = Path(__file__).resolve().parents[1] / "clients" / "windows" / "packaging" / "hermes.cmd"
+    assert "-m hermes.cli desktop" in cmd_path.read_text(encoding="utf-8")
 
 
 def test_desktop_ui_server_auth_settings_and_tier1_run(tmp_path):

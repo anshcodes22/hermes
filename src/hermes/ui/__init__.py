@@ -570,6 +570,8 @@ def _make_handler(
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "missing or invalid token"})
                 return
             if parsed.path == "/api/state":
+                from .voice import check_brain_running
+
                 cfg = load_config(config_path if config_path.exists() else None)
                 repo = _effective_repo(cfg)
                 voice_info = (
@@ -584,6 +586,9 @@ def _make_handler(
                         "platform": _current_platform(),
                         "config_path": str(config_path),
                         "setup_complete": bool(cfg.setup_complete),
+                        "brain_running": bool(voice_info.get("brain_running"))
+                        if "brain_running" in voice_info
+                        else check_brain_running(),
                         "settings": {k: getattr(cfg, k) for k in ALLOWED_KEYS},
                         "keys_present": {
                             vendor: bool(cfg.api_key(vendor)) for vendor in CREDENTIAL_ENV_MAP if vendor != "groq"
@@ -594,6 +599,16 @@ def _make_handler(
                         "downloads": download_links(repo),
                     },
                 )
+                return
+            if parsed.path == "/api/log":
+                from .voice import LOG_PATH, read_log_entries
+
+                qs = parse_qs(parsed.query)
+                try:
+                    limit = int((qs.get("limit") or ["100"])[0])
+                except ValueError:
+                    limit = 100
+                self._json(HTTPStatus.OK, {"ok": True, "path": str(LOG_PATH), "entries": read_log_entries(limit)})
                 return
             if parsed.path == "/api/updates":
                 cfg = load_config(config_path if config_path.exists() else None)
