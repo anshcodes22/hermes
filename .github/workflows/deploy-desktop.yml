@@ -1,0 +1,197 @@
+# Builds and publishes the two desktop setups (Linux AppImage and Windows MSI)
+# to GitHub Releases so an external website can link straight to:
+#   https://github.com/<OWNER>/<REPO>/releases/latest/download/Hermes-linux-x86_64.AppImage
+#   https://github.com/<OWNER>/<REPO>/releases/latest/download/Hermes-windows-x64.msi
+#   https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json
+#   https://github.com/<OWNER>/<REPO>/releases/latest/download/SHA256SUMS
+#
+# Triggers on pushing a v* tag (e.g. v0.3.1) or manually from the Actions tab.
+name: Deploy Desktop (Linux & Windows)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to v<pyproject.toml version>)"
+        required: false
+        type: string
+      draft:
+        description: "Create as draft instead of publishing immediately"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+
+jobs:
+  meta:
+    name: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          ver="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -z "$INPUT_TAG" ]]; then
+            tag="v$ver"
+          fi
+          if [[ "$tag" != "v$ver" ]]; then
+            echo "::error::tag $tag does not match pyproject.toml (v$ver): bump pyproject.toml first"
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: linux-appimage
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build packages (PipeWire headers, clang)
+        run: |
+          { grep -rls 'packages\.microsoft\.com' /etc/apt/sources.list.d || true; } | xargs -r sudo rm -f
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev clang file
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build Linux AppImage
+        run: |
+          clients/linux/packaging/build-appimage.sh
+          mkdir -p out
+          cp .scratch/appimage/Hermes-x86_64.AppImage out/Hermes-linux-x86_64.AppImage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: desktop-linux
+          path: out/Hermes-linux-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: windows-msi
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build and verify Windows MSI
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          clients/windows/packaging/build-msi.ps1 -HostPython python -Version $env:VERSION
+          $msi = "clients/windows/packaging/out/Hermes-$env:VERSION-x64.msi"
+          python -I scripts/ci/check_msi.py tables $msi
+          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
+          clients/windows/packaging/check-msi.ps1 -Msi $msi -Version $env:VERSION
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item $msi out/Hermes-windows-x64.msi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: desktop-windows
+          path: out/Hermes-windows-x64.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish-release
+    needs: [meta, linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS and latest.json
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          dist = Path("dist")
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          files = sorted(p for p in dist.iterdir() if p.is_file())
+          sums = []
+          assets = {}
+          for p in files:
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              sums.append(f"{digest}  {p.name}")
+              assets[p.name] = {
+                  "name": p.name,
+                  "size": p.stat().st_size,
+                  "sha256": digest,
+                  "url": f"{base}/{p.name}",
+              }
+          (dist / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+          manifest = {
+              "schema": 1,
+              "version": version,
+              "tag": tag,
+              "repo": repo,
+              "published": datetime.now(timezone.utc).isoformat(),
+              "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "assets": assets,
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          DRAFT: ${{ inputs.draft == true }}
+        run: |
+          flags=(--generate-notes --title "HERMES $TAG")
+          if [ "$DRAFT" = "true" ]; then flags+=(--draft); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* "${flags[@]}"
+          fi

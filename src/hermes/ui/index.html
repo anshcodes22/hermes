@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HERMES</title>
+<style>
+  :root {
+    --bg: #eef0f4;
+    --card: rgba(255, 255, 255, 0.94);
+    --surface: #f6f7f9;
+    --border: rgba(15, 23, 42, 0.10);
+    --text: #111827;
+    --muted: #64748b;
+    --accent: #0a84ff;
+    --accent-soft: rgba(10, 132, 255, 0.12);
+    --ok: #16a34a;
+    --warn: #d97706;
+    --warn-soft: rgba(217, 119, 6, 0.12);
+    --shadow: 0 24px 60px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0c0d10;
+      --card: rgba(28, 29, 34, 0.96);
+      --surface: #25272e;
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #3b9eff;
+      --accent-soft: rgba(59, 158, 255, 0.18);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+  }
+  [data-theme="dark"] {
+    --bg: #0c0d10;
+    --card: rgba(28, 29, 34, 0.96);
+    --surface: #25272e;
+    --border: rgba(255, 255, 255, 0.10);
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --accent: #3b9eff;
+    --accent-soft: rgba(59, 158, 255, 0.18);
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.16);
+    --shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(circle at top, rgba(10,132,255,0.08), transparent 55%), var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 20px 14px;
+  }
+  .window {
+    width: 100%;
+    max-width: 440px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+    backdrop-filter: blur(20px);
+  }
+  /* Rounded titlebar */
+  .titlebar {
+    height: 44px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .dots { display: flex; gap: 8px; align-items: center; }
+  .dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 0.5px solid rgba(0,0,0,0.18);
+    cursor: pointer; padding: 0;
+  }
+  .dot.red { background: #ff5f57; }
+  .dot.yellow { background: #febc2e; }
+  .dot.green { background: #28c840; }
+  .title { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; }
+  .ver {
+    font-size: 11px; color: var(--muted);
+    background: var(--card); padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--border);
+  }
+  .update-banner {
+    display: none;
+    margin: 12px 14px 0;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--warn-soft);
+    border: 1px solid rgba(217,119,6,0.35);
+    font-size: 12px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .update-banner.show { display: flex; }
+  .update-banner a { color: var(--accent); font-weight: 600; text-decoration: none; white-space: nowrap; }
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    margin: 12px 14px;
+    padding: 3px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .tab {
+    border: 0; background: transparent; color: var(--muted);
+    font-size: 12px; font-weight: 600;
+    padding: 7px 0; border-radius: 7px; cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .tab.active {
+    background: var(--card); color: var(--text);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.10);
+  }
+  .panel { display: none; padding: 0 14px 16px; }
+  .panel.active { display: block; }
+  .field-label {
+    font-size: 11px; font-weight: 600; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.04em;
+    margin: 10px 0 6px;
+  }
+  input[type="text"], select {
+    width: 100%; padding: 9px 11px;
+    border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface); color: var(--text);
+    font-size: 13px; outline: none;
+  }
+  input[type="text"]:focus, select:focus {
+    border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .row { display: flex; gap: 8px; }
+  .btn {
+    border: 0; border-radius: 10px; padding: 9px 14px;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+    background: var(--accent); color: #fff; white-space: nowrap;
+  }
+  .btn.secondary {
+    background: var(--surface); color: var(--text);
+    border: 1px solid var(--border);
+  }
+  .btn:disabled { opacity: 0.55; cursor: wait; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    border: 1px solid var(--border); background: var(--surface);
+    color: var(--text); border-radius: 999px;
+    padding: 5px 10px; font-size: 11.5px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+  .tier-card {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: 12px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .tier-card.selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .tier-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; }
+  .badge {
+    font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+  }
+  .badge.ok { color: var(--ok); border-color: rgba(22,163,74,0.35); }
+  .tier-desc { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+  .log {
+    margin-top: 12px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 10px;
+    min-height: 120px;
+    max-height: 220px;
+    overflow-y: auto;
+    font-size: 12px;
+  }
+  .log-item { padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .log-item:last-child { border-bottom: 0; }
+  .log-route { font-weight: 600; color: var(--accent); font-size: 11px; }
+  .log-cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .dl-card {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 12px; border-radius: 12px;
+    background: var(--surface); border: 1px solid var(--border);
+    margin-top: 8px; text-decoration: none; color: var(--text);
+  }
+  .dl-card:hover { border-color: var(--accent); }
+  .dl-sub { font-size: 11px; color: var(--muted); }
+  .status-msg { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 16px; }
+</style>
+</head>
+<body>
+  <div class="window">
+    <div class="titlebar">
+      <div class="dots">
+        <button class="dot red" id="btnClose" title="Close"></button>
+        <button class="dot yellow" id="btnTheme" title="Toggle Light / Dark"></button>
+        <button class="dot green" id="btnTierBadge" title="Active Tier"></button>
+      </div>
+      <div class="title">HERMES</div>
+      <div class="ver" id="verBadge">v1.0.0</div>
+    </div>
+
+    <div class="update-banner" id="updateBanner">
+      <span id="updateBannerText">Update available!</span>
+      <a href="#" id="updateBannerLink" target="_blank" rel="noopener">Download</a>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="run">Run</button>
+      <button class="tab" data-tab="settings">Settings</button>
+      <button class="tab" data-tab="updates">Updates</button>
+    </div>
+
+    <!-- RUN TAB -->
+    <div class="panel active" id="panel-run">
+      <div class="field-label">Ask HERMES (<span id="activeTierLabel">Tier 1 · Instant</span>)</div>
+      <div class="row">
+        <input type="text" id="cmdInput" placeholder="e.g. open browser, next tab, click Search">
+        <button class="btn" id="btnRun">Run</button>
+      </div>
+
+      <div class="field-label">Target App (optional — enables browser &amp; instant element clicks)</div>
+      <input type="text" id="appInput" placeholder="e.g. chrome, firefox, explorer, files">
+
+      <div class="field-label">Quick Tier 1 Actions</div>
+      <div class="chips" id="chips">
+        <button class="chip">open browser</button>
+        <button class="chip">open files</button>
+        <button class="chip">open terminal</button>
+        <button class="chip">new tab</button>
+        <button class="chip">next tab</button>
+        <button class="chip">address bar</button>
+        <button class="chip">scroll down</button>
+        <button class="chip">copy</button>
+        <button class="chip">paste</button>
+        <button class="chip">find</button>
+      </div>
+
+      <div class="log" id="log">
+        <div class="log-item">
+          <div class="log-route">Ready · Tier 1 Default</div>
+          <div>Open apps, switch tabs, navigate folders, and click elements with zero model wait.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SETTINGS TAB -->
+    <div class="panel" id="panel-settings">
+      <div class="field-label">Performance Tier</div>
+
+      <div class="tier-card" data-tier="1">
+        <div class="tier-head"><span>Tier 1 — Fast &amp; Instant</span><span class="badge ok">DEFAULT</span></div>
+        <div class="tier-desc">Open apps, switch tabs (tab 1–9, next/prev, reopen), browser &amp; folder navigation, and direct element clicking with zero AI delay or API key.</div>
+      </div>
+
+      <div class="tier-card" data-tier="2">
+        <div class="tier-head"><span>Tier 2 — Local / Fast AI</span><span class="badge">HYBRID</span></div>
+        <div class="tier-desc">Runs Tier 1 first, then routes unmatched commands to <code>simple_provider</code> (e.g. local Ollama or Flash Lite).</div>
+      </div>
+
+      <div class="tier-card" data-tier="3">
+        <div class="tier-head"><span>Tier 3 — Full Combo</span><span class="badge">PRO</span></div>
+        <div class="tier-desc">Tier 1 + local model for simple tasks + cloud planner for complex tasks + automatic fallback + Live voice.</div>
+      </div>
+
+      <div class="field-label">Tier 2 Simple Provider</div>
+      <input type="text" id="simpleProvider" placeholder="ollama:qwen2.5vl:3b">
+
+      <div class="field-label">Primary Provider (Tier 3)</div>
+      <input type="text" id="primaryProvider" placeholder="vendor:model">
+
+      <div class="field-label">Fallback Provider (Tier 3)</div>
+      <input type="text" id="fallbackProvider" placeholder="vendor:model">
+
+      <div class="field-label">Decision / Safety Model</div>
+      <input type="text" id="decider" placeholder="local">
+
+      <div class="field-label">GitHub Update Repo (owner/repo)</div>
+      <input type="text" id="updateRepo" placeholder="anshcodes22/hermes">
+
+      <div class="row" style="margin-top:12px;">
+        <button class="btn" id="btnSave" style="flex:1;">Save Settings</button>
+      </div>
+      <div class="status-msg" id="saveStatus"></div>
+    </div>
+
+    <!-- UPDATES TAB -->
+    <div class="panel" id="panel-updates">
+      <div class="tier-card">
+        <div class="tier-head">
+          <span>Installed Version</span>
+          <span class="badge ok" id="updCurrent">1.0.0</span>
+        </div>
+        <div class="tier-desc" id="updStatus">Checking GitHub Releases for updates…</div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn secondary" id="btnCheckUpdates" style="flex:1;">Check for Updates</button>
+          <a class="btn" id="btnOpenRelease" href="#" target="_blank" rel="noopener" style="text-decoration:none;display:none;">Release Notes</a>
+        </div>
+      </div>
+
+      <div class="field-label">Download Setups (GitHub Releases)</div>
+      <a class="dl-card" id="dlLinux" href="#" target="_blank" rel="noopener">
+        <div>
+          <div style="font-weight:600;font-size:13px;">HERMES for Linux</div>
+          <div class="dl-sub">Hermes-linux-x86_64.AppImage</div>
+        </div>
+        <span class="badge">Download</span>
+      </a>
+      <a class="dl-card" id="dlWindows" href="#" target="_blank" rel="noopener">
+        <div>
+          <div style="font-weight:600;font-size:13px;">HERMES for Windows</div>
+          <div class="dl-sub">Hermes-windows-x64.msi</div>
+        </div>
+        <span class="badge">Download</span>
+      </a>
+      <a class="dl-card" id="dlSums" href="#" target="_blank" rel="noopener">
+        <div>
+          <div style="font-weight:600;font-size:13px;">SHA256 Checksums</div>
+          <div class="dl-sub">SHA256SUMS</div>
+        </div>
+        <span class="badge">Verify</span>
+      </a>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+  let selectedTier = 1;
+
+  const headers = () => ({ "Content-Type": "application/json", "X-Hermes-Token": token });
+
+  function selectTier(t) {
+    selectedTier = Number(t) || 1;
+    document.querySelectorAll(".tier-card[data-tier]").forEach(c => {
+      c.classList.toggle("selected", Number(c.dataset.tier) === selectedTier);
+    });
+    const labels = { 1: "Tier 1 · Instant", 2: "Tier 2 · Local AI", 3: "Tier 3 · Full Combo" };
+    document.getElementById("activeTierLabel").textContent = labels[selectedTier] || labels[1];
+  }
+
+  function applyDownloads(dl) {
+    if (!dl) return;
+    document.getElementById("dlLinux").href = dl.linux_appimage;
+    document.getElementById("dlWindows").href = dl.windows_msi;
+    document.getElementById("dlSums").href = dl.checksums;
+  }
+
+  function appendLog(route, msg, cmds = []) {
+    const log = document.getElementById("log");
+    const div = document.createElement("div");
+    div.className = "log-item";
+    const r = document.createElement("div");
+    r.className = "log-route";
+    r.textContent = route;
+    const m = document.createElement("div");
+    m.textContent = msg;
+    div.append(r, m);
+    if (cmds.length) {
+      const c = document.createElement("div");
+      c.className = "log-cmd";
+      c.textContent = cmds.join("  |  ");
+      div.append(c);
+    }
+    log.prepend(div);
+  }
+
+  async function loadState() {
+    const res = await fetch("/api/state", { headers: headers() });
+    if (!res.ok) return;
+    const data = await res.json();
+    document.getElementById("verBadge").textContent = "v" + data.version;
+    document.getElementById("updCurrent").textContent = data.version;
+    const s = data.settings;
+    selectTier(s.tier || 1);
+    document.getElementById("simpleProvider").value = s.simple_provider || "";
+    document.getElementById("primaryProvider").value = s.provider || "";
+    document.getElementById("fallbackProvider").value = s.fallback_provider || "";
+    document.getElementById("decider").value = s.decider || "local";
+    document.getElementById("updateRepo").value = s.update_repo || "";
+    applyDownloads(data.downloads);
+  }
+
+  async function checkUpdates() {
+    const btn = document.getElementById("btnCheckUpdates");
+    const status = document.getElementById("updStatus");
+    const banner = document.getElementById("updateBanner");
+    const relBtn = document.getElementById("btnOpenRelease");
+    btn.disabled = true;
+    status.textContent = "Checking GitHub Releases…";
+    try {
+      const repo = encodeURIComponent(document.getElementById("updateRepo").value.trim());
+      const res = await fetch(`/api/updates${repo ? "?repo=" + repo : ""}`, { headers: headers() });
+      const data = await res.json();
+      applyDownloads(data.downloads);
+      if (!data.ok) {
+        status.textContent = data.error || "Could not check updates.";
+        banner.classList.remove("show");
+        relBtn.style.display = "none";
+      } else if (data.update_available) {
+        status.textContent = `New version ${data.latest_tag} is available (installed: v${data.current}).`;
+        document.getElementById("updateBannerText").textContent = `Update ${data.latest_tag} available on GitHub`;
+        document.getElementById("updateBannerLink").href = data.notes_url;
+        relBtn.href = data.notes_url;
+        relBtn.style.display = "inline-block";
+        banner.classList.add("show");
+      } else {
+        status.textContent = `You're up to date (latest: ${data.latest_tag || "v" + data.current}).`;
+        banner.classList.remove("show");
+        relBtn.href = data.notes_url;
+        relBtn.style.display = "inline-block";
+      }
+    } catch {
+      status.textContent = "Offline — could not reach GitHub Releases.";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function runCommand() {
+    const input = document.getElementById("cmdInput");
+    const text = input.value.trim();
+    if (!text) return;
+    const app = document.getElementById("appInput").value.trim();
+    const res = await fetch("/api/run", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ text, app }),
+    });
+    const data = await res.json();
+    appendLog(data.route || "Error", data.message || data.error || "", data.commands || []);
+    input.value = "";
+  }
+
+  document.querySelectorAll(".tab").forEach(tab => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t === tab));
+      document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + tab.dataset.tab));
+    });
+  });
+  document.querySelectorAll(".tier-card[data-tier]").forEach(card => {
+    card.addEventListener("click", () => selectTier(card.dataset.tier));
+  });
+  document.getElementById("chips").addEventListener("click", e => {
+    if (e.target.classList.contains("chip")) {
+      document.getElementById("cmdInput").value = e.target.textContent;
+      runCommand();
+    }
+  });
+  document.getElementById("btnRun").addEventListener("click", runCommand);
+  document.getElementById("cmdInput").addEventListener("keydown", e => {
+    if (e.key === "Enter") runCommand();
+  });
+  document.getElementById("btnSave").addEventListener("click", async () => {
+    const status = document.getElementById("saveStatus");
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({
+        tier: selectedTier,
+        simple_provider: document.getElementById("simpleProvider").value.trim(),
+        provider: document.getElementById("primaryProvider").value.trim(),
+        fallback_provider: document.getElementById("fallbackProvider").value.trim(),
+        decider: document.getElementById("decider").value.trim(),
+        update_repo: document.getElementById("updateRepo").value.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      applyDownloads(data.downloads);
+      status.textContent = "Saved to config.toml (restart the brain to apply provider changes).";
+    } else {
+      status.textContent = data.error || "Could not save settings.";
+    }
+  });
+  document.getElementById("btnCheckUpdates").addEventListener("click", checkUpdates);
+  document.getElementById("btnTheme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+  });
+  document.getElementById("btnClose").addEventListener("click", () => window.close());
+
+  loadState().then(checkUpdates);
+})();
+</script>
+</body>
+</html>
