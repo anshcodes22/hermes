@@ -290,7 +290,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
 
     def stopped(result, *named):
         code, out, _, started = result
-        assert code == 1 and "Hermes is ready" not in out and "TASK-PROMPT" not in out and not started, out
+        assert code == 1 and "HERMES is ready" not in out and "TASK-PROMPT" not in out and not started, out
         for text in named:
             assert text in out, (text, out)
 
@@ -311,11 +311,11 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     # Unchanged: a brain that answers is reused without its files; one that
     # starts is waited for, through a crash on a retry; 61 probes then stop.
     code, out, probes, started = run([0], brain=False, python=False)
-    assert code == 0 and "Hermes is ready" in out and "TASK-PROMPT" in out and probes == 1 and not started
+    assert code == 0 and "HERMES is ready" in out and "TASK-PROMPT" in out and probes == 1 and not started
     code, out, probes, started = run([1, -1073741819])
-    assert code == 0 and "Hermes is ready" in out and probes == 3 and started
+    assert code == 0 and "HERMES is ready" in out and probes == 3 and started
     code, out, probes, started = run([], default=1)
-    assert code == 1 and "within a minute" in out and "Hermes is ready" not in out and probes == 61 and started
+    assert code == 1 and "within a minute" in out and "HERMES is ready" not in out and probes == 61 and started
 
 
 def test_ci_and_release_install_check_and_remove_the_msi():
