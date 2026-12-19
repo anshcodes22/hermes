@@ -474,6 +474,8 @@ def test_zero_api_browser_url_type_and_screenshot_click(monkeypatch):
     monkeypatch.setattr(
         voice, "_find_browser_binary", lambda b: "/usr/bin/google-chrome" if "chrome" in b.lower() else None
     )
+    monkeypatch.setattr(voice, "_get_uinput_keyboard", lambda: None)
+    monkeypatch.setattr(voice, "_get_uinput_pointer", lambda: None)
     monkeypatch.setattr(voice.subprocess, "Popen", lambda argv, **_kw: launched.append(list(argv)))
     monkeypatch.setattr(
         voice.shutil,
@@ -515,6 +517,25 @@ def test_zero_api_browser_url_type_and_screenshot_click(monkeypatch):
     assert len(desktop._teardrop_polygon(48.0, 48.0, 21.0)) > 20
     assert desktop._error_shake_offset(0.05) != 0.0
     assert desktop._error_shake_offset(0.8) == 0.0
+
+    # 6. uinput click preferred on Linux Wayland + Alt+F4 close blocked on Linux & Windows
+    clicked = []
+
+    class FakePtr:
+        def click(self, nx, ny, *, button="left", double=False):
+            clicked.append((nx, ny, button, double))
+
+    monkeypatch.setattr(voice, "_get_uinput_pointer", lambda: FakePtr())
+    ok_c, _ = voice._click_screen_point(0.052, 0.285, 1920, 1080)
+    assert ok_c is True and clicked == [(0.052, 0.285, "left", False)]
+
+    from pathlib import Path
+
+    desktop_src = Path(desktop.__file__).read_text(encoding="utf-8")
+    assert 'connect("delete-event"' in desktop_src
+    assert 'protocol("WM_DELETE_WINDOW"' in desktop_src
+    assert "Alt-F4" in desktop_src
+    assert 'connect("destroy", do_exit)' not in desktop_src
 
 
 def test_desktop_ui_server_auth_settings_and_tier1_run(tmp_path):

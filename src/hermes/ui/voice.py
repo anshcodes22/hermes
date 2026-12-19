@@ -674,6 +674,333 @@ def _resolve_site_url(label: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Pure-stdlib Linux /dev/uinput backend (works on native Wayland + X11 apps)
+# ---------------------------------------------------------------------------
+_UI_SET_EVBIT = 0x40045564
+_UI_SET_KEYBIT = 0x40045565
+_UI_SET_RELBIT = 0x40045566
+_UI_SET_ABSBIT = 0x40045567
+_UI_SET_PROPBIT = 0x4004556E
+_UI_DEV_CREATE = 0x5501
+_UI_DEV_DESTROY = 0x5502
+_EV_SYN, _EV_KEY, _EV_REL, _EV_ABS = 0x00, 0x01, 0x02, 0x03
+_SYN_REPORT = 0x00
+_ABS_X, _ABS_Y = 0x00, 0x01
+_REL_WHEEL = 0x08
+_BTN_LEFT, _BTN_RIGHT = 0x110, 0x111
+_INPUT_PROP_DIRECT = 0x01
+
+_LINUX_KEYCODES: dict[str, int] = {
+    "esc": 1,
+    "escape": 1,
+    "1": 2,
+    "2": 3,
+    "3": 4,
+    "4": 5,
+    "5": 6,
+    "6": 7,
+    "7": 8,
+    "8": 9,
+    "9": 10,
+    "0": 11,
+    "-": 12,
+    "=": 13,
+    "backspace": 14,
+    "tab": 15,
+    "q": 16,
+    "w": 17,
+    "e": 18,
+    "r": 19,
+    "t": 20,
+    "y": 21,
+    "u": 22,
+    "i": 23,
+    "o": 24,
+    "p": 25,
+    "[": 26,
+    "]": 27,
+    "enter": 28,
+    "return": 28,
+    "ctrl": 29,
+    "control": 29,
+    "a": 30,
+    "s": 31,
+    "d": 32,
+    "f": 33,
+    "g": 34,
+    "h": 35,
+    "j": 36,
+    "k": 37,
+    "l": 38,
+    ";": 39,
+    "'": 40,
+    "`": 41,
+    "shift": 42,
+    "\\": 43,
+    "z": 44,
+    "x": 45,
+    "c": 46,
+    "v": 47,
+    "b": 48,
+    "n": 49,
+    "m": 50,
+    ",": 51,
+    ".": 52,
+    "/": 53,
+    "alt": 56,
+    "space": 57,
+    " ": 57,
+    "up": 103,
+    "pageup": 104,
+    "left": 105,
+    "right": 106,
+    "end": 107,
+    "down": 108,
+    "pagedown": 109,
+    "home": 102,
+    "delete": 111,
+    "super": 125,
+    "command": 125,
+    "cmd": 125,
+    "win": 125,
+}
+_SHIFT_CHARS: dict[str, str] = {
+    "!": "1",
+    "@": "2",
+    "#": "3",
+    "$": "4",
+    "%": "5",
+    "^": "6",
+    "&": "7",
+    "*": "8",
+    "(": "9",
+    ")": "0",
+    "_": "-",
+    "+": "=",
+    "{": "[",
+    "}": "]",
+    "|": "\\",
+    ":": ";",
+    '"': "'",
+    "~": "`",
+    "<": ",",
+    ">": ".",
+    "?": "/",
+}
+
+
+def _uinput_emit(fd: int, ev_type: int, code: int, value: int) -> None:
+    os.write(fd, struct.pack("llHHi", 0, 0, ev_type, code, value))
+
+
+class _UInputPointer:
+    """Absolute virtual pointer via /dev/uinput (works across native Wayland & X11)."""
+
+    def __init__(self) -> None:
+        import atexit
+        import fcntl
+
+        self._fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self._fd, _UI_SET_EVBIT, _EV_SYN)
+        fcntl.ioctl(self._fd, _UI_SET_EVBIT, _EV_KEY)
+        fcntl.ioctl(self._fd, _UI_SET_KEYBIT, _BTN_LEFT)
+        fcntl.ioctl(self._fd, _UI_SET_KEYBIT, _BTN_RIGHT)
+        fcntl.ioctl(self._fd, _UI_SET_EVBIT, _EV_REL)
+        fcntl.ioctl(self._fd, _UI_SET_RELBIT, _REL_WHEEL)
+        fcntl.ioctl(self._fd, _UI_SET_EVBIT, _EV_ABS)
+        fcntl.ioctl(self._fd, _UI_SET_ABSBIT, _ABS_X)
+        fcntl.ioctl(self._fd, _UI_SET_ABSBIT, _ABS_Y)
+        fcntl.ioctl(self._fd, _UI_SET_PROPBIT, _INPUT_PROP_DIRECT)
+        absmax = [0] * 64
+        absmin = [0] * 64
+        absfuzz = [0] * 64
+        absflat = [0] * 64
+        absmax[_ABS_X] = 32767
+        absmax[_ABS_Y] = 32767
+        uidev = struct.pack(
+            "80sHHHHI64i64i64i64i",
+            b"hermes-virtual-pointer",
+            0x03,
+            0x1234,
+            0x5678,
+            1,
+            0,
+            *absmax,
+            *absmin,
+            *absfuzz,
+            *absflat,
+        )
+        os.write(self._fd, uidev)
+        fcntl.ioctl(self._fd, _UI_DEV_CREATE)
+        time.sleep(0.18)  # let libinput / compositor register the new pointer
+        atexit.register(self.close)
+
+    def click(self, nx: float, ny: float, *, button: str = "left", double: bool = False) -> None:
+        ax = max(0, min(32767, int(round(nx * 32767))))
+        ay = max(0, min(32767, int(round(ny * 32767))))
+        btn = _BTN_RIGHT if button == "right" else _BTN_LEFT
+        _uinput_emit(self._fd, _EV_ABS, _ABS_X, ax)
+        _uinput_emit(self._fd, _EV_ABS, _ABS_Y, ay)
+        _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+        time.sleep(0.05)
+        for i in range(2 if double else 1):
+            _uinput_emit(self._fd, _EV_KEY, btn, 1)
+            _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.035)
+            _uinput_emit(self._fd, _EV_KEY, btn, 0)
+            _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            if double and i == 0:
+                time.sleep(0.06)
+
+    def scroll(self, dy: int) -> None:
+        # Linux REL_WHEEL: positive = up, negative = down
+        steps = max(1, min(10, abs(dy) // 120))
+        direction = -1 if dy > 0 else 1
+        for _ in range(steps):
+            _uinput_emit(self._fd, _EV_REL, _REL_WHEEL, direction)
+            _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.02)
+
+    def close(self) -> None:
+        if self._fd < 0:
+            return
+        try:
+            import fcntl
+
+            fcntl.ioctl(self._fd, _UI_DEV_DESTROY)
+        except Exception:
+            pass
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+        self._fd = -1
+
+
+class _UInputKeyboard:
+    """Virtual keyboard via /dev/uinput (works across native Wayland & X11)."""
+
+    def __init__(self) -> None:
+        import atexit
+        import fcntl
+
+        self._fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self._fd, _UI_SET_EVBIT, _EV_SYN)
+        fcntl.ioctl(self._fd, _UI_SET_EVBIT, _EV_KEY)
+        for code in sorted(set(_LINUX_KEYCODES.values())):
+            fcntl.ioctl(self._fd, _UI_SET_KEYBIT, code)
+        absz = [0] * 64
+        uidev = struct.pack(
+            "80sHHHHI64i64i64i64i",
+            b"hermes-virtual-keyboard",
+            0x03,
+            0x1234,
+            0x5679,
+            1,
+            0,
+            *absz,
+            *absz,
+            *absz,
+            *absz,
+        )
+        os.write(self._fd, uidev)
+        fcntl.ioctl(self._fd, _UI_DEV_CREATE)
+        time.sleep(0.18)
+        atexit.register(self.close)
+
+    def press_combo(self, combo: str) -> bool:
+        parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+        codes = [_LINUX_KEYCODES.get(p) for p in parts]
+        if not codes or any(c is None for c in codes):
+            return False
+        for c in codes:
+            _uinput_emit(self._fd, _EV_KEY, int(c), 1)  # type: ignore[arg-type]
+            _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.015)
+        for c in reversed(codes):
+            _uinput_emit(self._fd, _EV_KEY, int(c), 0)  # type: ignore[arg-type]
+            _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.015)
+        return True
+
+    def type_text(self, text: str) -> None:
+        shift_code = _LINUX_KEYCODES["shift"]
+        for ch in text:
+            if ch == "\n":
+                code, need_shift = _LINUX_KEYCODES["enter"], False
+            elif ch in _SHIFT_CHARS:
+                code, need_shift = _LINUX_KEYCODES[_SHIFT_CHARS[ch]], True
+            elif "A" <= ch <= "Z":
+                code, need_shift = _LINUX_KEYCODES[ch.lower()], True
+            elif ch in _LINUX_KEYCODES:
+                code, need_shift = _LINUX_KEYCODES[ch], False
+            else:
+                continue
+            if need_shift:
+                _uinput_emit(self._fd, _EV_KEY, shift_code, 1)
+                _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            _uinput_emit(self._fd, _EV_KEY, code, 1)
+            _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.008)
+            _uinput_emit(self._fd, _EV_KEY, code, 0)
+            _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            if need_shift:
+                _uinput_emit(self._fd, _EV_KEY, shift_code, 0)
+                _uinput_emit(self._fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.008)
+
+    def close(self) -> None:
+        if self._fd < 0:
+            return
+        try:
+            import fcntl
+
+            fcntl.ioctl(self._fd, _UI_DEV_DESTROY)
+        except Exception:
+            pass
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+        self._fd = -1
+
+
+_UINPUT_LOCK = threading.Lock()
+_UINPUT_PTR: _UInputPointer | None = None
+_UINPUT_KBD: _UInputKeyboard | None = None
+
+
+def _get_uinput_pointer() -> _UInputPointer | None:
+    global _UINPUT_PTR
+    if sys.platform == "win32":
+        return None
+    with _UINPUT_LOCK:
+        if _UINPUT_PTR is None:
+            try:
+                _UINPUT_PTR = _UInputPointer()
+                _log("uinput virtual pointer ready (works on native Wayland & X11)")
+            except Exception as exc:
+                _log(f"uinput pointer unavailable: {exc}")
+                return None
+        return _UINPUT_PTR
+
+
+def _get_uinput_keyboard() -> _UInputKeyboard | None:
+    global _UINPUT_KBD
+    if sys.platform == "win32":
+        return None
+    with _UINPUT_LOCK:
+        if _UINPUT_KBD is None:
+            try:
+                _UINPUT_KBD = _UInputKeyboard()
+                _log("uinput virtual keyboard ready (works on native Wayland & X11)")
+            except Exception as exc:
+                _log(f"uinput keyboard unavailable: {exc}")
+                return None
+        return _UINPUT_KBD
+
+
 def _type_text_local(text: str) -> tuple[bool, str]:
     """Type dictated text into the currently focused field locally (zero LLM call)."""
     clean = (text or "").strip()
@@ -691,6 +1018,12 @@ def _type_text_local(text: str) -> tuple[bool, str]:
             return True, f"Typed: {clean[:36]}"
         except Exception as exc:
             return False, f"Typing failed: {str(exc)[:80]}"
+    # Prefer /dev/uinput on Linux (works on native Wayland Brave/Chrome/etc.)
+    if all(ch.isascii() for ch in clean):
+        kbd = _get_uinput_keyboard()
+        if kbd is not None:
+            kbd.type_text(clean)
+            return True, f"Typed: {clean[:36]}"
     xdotool = shutil.which("xdotool")
     if not xdotool:
         return False, "Install xdotool to type"
@@ -943,7 +1276,7 @@ def _vision_find_point(png_bytes: bytes, target: str, cfg: Config) -> dict[str, 
 def _click_screen_point(
     nx: float, ny: float, width: int, height: int, *, button: str = "left", double: bool = False
 ) -> tuple[bool, str]:
-    """Click normalized ``(nx, ny)`` on Linux (xdotool) or Windows (SendInput)."""
+    """Click normalized ``(nx, ny)`` on Linux (uinput for Wayland+X11, else xdotool) or Windows (SendInput)."""
     px = max(0, min(width - 1, int(round(nx * width))))
     py = max(0, min(height - 1, int(round(ny * height))))
     if sys.platform == "win32":
@@ -957,9 +1290,14 @@ def _click_screen_point(
             backend.post(OSEvent(kind="mouse_down", button=button))
             backend.post(OSEvent(kind="mouse_up", button=button))
         return True, f"Clicked ({px}, {py})"
+    # Prefer /dev/uinput on Linux so clicks reach native Wayland windows (e.g., Snap Brave/Chrome).
+    ptr = _get_uinput_pointer()
+    if ptr is not None:
+        ptr.click(nx, ny, button=button, double=double)
+        return True, f"Clicked ({px}, {py})"
     xdotool = shutil.which("xdotool")
     if not xdotool:
-        return False, "Install xdotool to click"
+        return False, "No click backend (/dev/uinput or xdotool)"
     btn = "3" if button == "right" else "1"
     argv = [xdotool, "mousemove", str(px), str(py), "click"]
     if double:
@@ -1008,38 +1346,49 @@ def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
                 if not ok:
                     return False, msg
                 ran.append(msg)
-            elif not xdotool:
-                return False, f"Install xdotool to send shortcut '{combo}'"
             else:
-                xkey = (
-                    combo.replace("control+", "ctrl+")
-                    .replace("command+", "super+")
-                    .replace("cmd+", "super+")
-                    .replace("return", "Return")
-                )
-                subprocess.Popen(
-                    [xdotool, "key", "--clearmodifiers", xkey], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                )
-                suffix = " (X11/XWayland windows only)" if _is_wayland() else ""
-                ran.append(f"pressed {combo}{suffix}")
+                kbd = _get_uinput_keyboard()
+                if kbd is not None and kbd.press_combo(combo):
+                    ran.append(f"pressed {combo}")
+                elif xdotool:
+                    xkey = (
+                        combo.replace("control+", "ctrl+")
+                        .replace("command+", "super+")
+                        .replace("cmd+", "super+")
+                        .replace("return", "Return")
+                    )
+                    subprocess.Popen(
+                        [xdotool, "key", "--clearmodifiers", xkey],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    ran.append(f"pressed {combo}")
+                else:
+                    return False, f"No key backend for '{combo}'"
         elif line.startswith("scroll "):
             parts = line.split()
             if len(parts) >= 5 and sys.platform == "win32":
                 ok, msg = _send_windows_scroll(int(parts[4]))
                 ran.append(msg)
-            elif xdotool and len(parts) >= 5:
+            elif len(parts) >= 5:
                 dy = int(parts[4])
-                btn = "5" if dy > 0 else "4"
-                clicks = max(1, min(8, abs(dy) // 120))
-                subprocess.Popen(
-                    [xdotool, "click", "--repeat", str(clicks), btn],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                suffix = " (X11/XWayland windows only)" if _is_wayland() else ""
-                ran.append(f"scrolled{suffix}")
+                ptr = _get_uinput_pointer()
+                if ptr is not None:
+                    ptr.scroll(dy)
+                    ran.append("scrolled")
+                elif xdotool:
+                    btn = "5" if dy > 0 else "4"
+                    clicks = max(1, min(8, abs(dy) // 120))
+                    subprocess.Popen(
+                        [xdotool, "click", "--repeat", str(clicks), btn],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    ran.append("scrolled")
+                else:
+                    return False, "No scroll backend"
             else:
-                return False, "Install xdotool to scroll"
+                return False, "Invalid scroll command"
     return (True, ", ".join(ran)) if ran else (False, "No executable action")
 
 

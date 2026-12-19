@@ -707,7 +707,20 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         geo = mon.get_geometry()
         win.move(geo.x + geo.width - CANVAS_SIZE - 26, geo.y + geo.height - CANVAS_SIZE - 80)
 
-    win.connect("destroy", do_exit)
+    # Only allow quitting via clicking the hovering icon -> Exit button (block Alt+F4 / WM close).
+    def _block_close(_w, _ev) -> bool:
+        _log("ignored window close request (use Exit button)")
+        return True
+
+    def _block_alt_f4(_w, ev) -> bool:
+        if ev.keyval in (Gdk.KEY_F4, Gdk.KEY_q, Gdk.KEY_Q) and (ev.state & Gdk.ModifierType.MOD1_MASK):
+            if ev.keyval == Gdk.KEY_F4:
+                _log("ignored Alt+F4 on hovering window (use Exit button)")
+                return True
+        return False
+
+    win.connect("delete-event", _block_close)
+    win.connect("key-press-event", _block_alt_f4)
     win.show_all()
 
     if not cfg.setup_complete:
@@ -980,6 +993,9 @@ def _run_tk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     canvas.bind("<B1-Motion>", on_move)
     canvas.bind("<ButtonRelease-1>", on_up)
     canvas.bind("<Button-3>", on_right_click)
+    # Only allow quitting via clicking the hovering icon -> Exit button (block Alt+F4 / WM close).
+    root.protocol("WM_DELETE_WINDOW", lambda: _log("ignored WM_DELETE_WINDOW (use Exit button)"))
+    root.bind_all("<Alt-F4>", lambda _e: "break")
 
     sw = root.winfo_screenwidth()
     sh = root.winfo_screenheight()
