@@ -47,8 +47,51 @@ from .voice import (
 )
 
 ICON_SIZE = 54
-CANVAS_SIZE = 86  # room for animated concentric pulse rings around the logo
+CANVAS_SIZE = 96  # room for expanding concentric listening rings around the teardrop
 UPDATE_CHECK_INTERVAL_SEC = 3600
+
+# All 7 animated states for the hovering teardrop cursor (matching reference sheet):
+#   idle, listening, thinking, working, paused, error, done
+_TEARDROP_COLORS: dict[str, tuple[float, float, float]] = {
+    "idle": (1.00, 0.41, 0.23),  # coral
+    "listening": (1.00, 0.41, 0.23),
+    "thinking": (1.00, 0.41, 0.23),
+    "working": (1.00, 0.41, 0.23),
+    "paused": (0.96, 0.65, 0.14),  # amber
+    "error": (0.96, 0.25, 0.37),  # crimson-pink
+    "done": (1.00, 0.41, 0.23),
+}
+
+
+def _teardrop_polygon(cx: float, cy: float, size: float = 20.0, steps: int = 18) -> list[tuple[float, float]]:
+    """Sample the smooth teardrop cursor polygon pointing up-left (used by tkinter)."""
+    # Exact same cubic Bezier geometry used by Cairo on Linux.
+    p0 = (cx - 0.92 * size, cy - 0.92 * size)  # sharp tip (top-left)
+    c1a, c1b, p1 = (
+        (cx - 0.08 * size, cy - 0.72 * size),
+        (cx + 1.05 * size, cy - 0.12 * size),
+        (cx + 0.56 * size, cy + 0.56 * size),
+    )
+    c2a, c2b = (cx - 0.12 * size, cy + 1.05 * size), (cx - 0.72 * size, cy - 0.08 * size)
+
+    def bez(a, b, c, d, t):
+        mt = 1.0 - t
+        return (
+            mt * mt * mt * a[0] + 3 * mt * mt * t * b[0] + 3 * mt * t * t * c[0] + t * t * t * d[0],
+            mt * mt * mt * a[1] + 3 * mt * mt * t * b[1] + 3 * mt * t * t * c[1] + t * t * t * d[1],
+        )
+
+    pts = [bez(p0, c1a, c1b, p1, i / steps) for i in range(steps + 1)]
+    pts.extend(bez(p1, c2a, c2b, p0, i / steps) for i in range(1, steps))
+    return pts
+
+
+def _error_shake_offset(err_age_s: float) -> float:
+    """One crisp damped horizontal shake lasting ~0.42s after entering error state."""
+    if err_age_s < 0.0 or err_age_s > 0.42:
+        return 0.0
+    decay = 1.0 - (err_age_s / 0.42)
+    return math.sin(err_age_s * 46.0) * 6.0 * decay
 
 
 def _start_managed_brain() -> subprocess.Popen | None:
@@ -135,9 +178,12 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
 
     brain_proc = _start_managed_brain()
 
+    import time as _time
+
     state_holder: dict[str, object] = {
         "voice": "idle",
         "phase": 0.0,
+        "error_at": -10.0,
         "drawer_open": False,
         "update_available": False,
         "update_tag": "",
@@ -208,6 +254,8 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         GLib.idle_add(apply_update_badge, bool(available), str(tag or ""))
 
     def on_voice_state(st: str) -> None:
+        if st == "error" and state_holder["voice"] != "error":
+            state_holder["error_at"] = _time.monotonic()
         state_holder["voice"] = st
 
     # Hovering logo toast ONLY fires for valid executed commands (never chatter or noise).
@@ -248,8 +296,8 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
 
     threading.Thread(target=_update_checker_loop, daemon=True, name="hermes-update-check").start()
 
-    # Load crisp black-on-white symbol-only logo pixbuf for the hovering widget
-    logo_buf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(SYMBOL_PATH), ICON_SIZE - 8, ICON_SIZE - 8, True)
+    # Keep symbol.png strictly for window icon (hovering widget uses the coral teardrop cursor).
+    _ = GdkPixbuf
 
     def open_panel(view: str) -> None:
         target_url = f"{server_url_root}/?view={view}#token={token}"
@@ -466,63 +514,127 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     drawer.pack_start(settings_overlay, False, False, 0)
     drawer.pack_start(btn_exit, False, False, 0)
 
-    # Hovering black-on-white symbol logo with animated concentric pulse rings
+    # Hovering coral teardrop cursor with all 7 animated states
     area = Gtk.DrawingArea()
     area.set_size_request(CANVAS_SIZE, CANVAS_SIZE)
     area.set_events(
         Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK
     )
 
+    def _trace_teardrop(cr, cx: float, cy: float, size: float) -> None:
+        cr.new_path()
+        cr.move_to(cx - 0.92 * size, cy - 0.92 * size)
+        cr.curve_to(
+            cx - 0.08 * size,
+            cy - 0.72 * size,
+            cx + 1.05 * size,
+            cy - 0.12 * size,
+            cx + 0.56 * size,
+            cy + 0.56 * size,
+        )
+        cr.curve_to(
+            cx - 0.12 * size,
+            cy + 1.05 * size,
+            cx - 0.72 * size,
+            cy - 0.08 * size,
+            cx - 0.92 * size,
+            cy - 0.92 * size,
+        )
+        cr.close_path()
+
     def draw_logo(_widget, cr):
-        cx = CANVAS_SIZE / 2.0
-        cy = CANVAS_SIZE / 2.0
         st = str(state_holder["voice"])
         phase = float(state_holder["phase"])
+        shake = _error_shake_offset(_time.monotonic() - float(state_holder["error_at"])) if st == "error" else 0.0
+        cx = CANVAS_SIZE / 2.0 + shake
+        cy = CANVAS_SIZE / 2.0
+        size = 21.0
 
+        # 1. Soft background aura / state rings (matching uploaded reference states)
         if st == "listening":
-            for k in (0.0, 0.5):
+            for k in (0.0, 0.34, 0.68):
                 p = (phase + k) % 1.0
-                r = (ICON_SIZE / 2.0) + 2.0 + p * 14.0
-                alpha = (1.0 - p) * 0.58
-                cr.set_source_rgba(1.0, 0.36, 0.16, alpha)
-                cr.set_line_width(2.6)
+                r = 22.0 + p * 23.0
+                alpha = (1.0 - p) * 0.68
+                cr.set_source_rgba(1.0, 0.38, 0.20, alpha)
+                cr.set_line_width(3.0)
                 cr.arc(cx, cy, r, 0, 2 * math.pi)
                 cr.stroke()
-        elif st in ("thinking", "working"):
-            cr.set_source_rgba(1.0, 0.45, 0.22, 0.55)
-            cr.set_line_width(3.0)
-            a0 = phase * 2 * math.pi
-            cr.arc(cx, cy, ICON_SIZE / 2.0 + 5.0, a0, a0 + math.pi * 1.15)
-            cr.stroke()
-        elif st == "done":
-            cr.set_source_rgba(0.13, 0.77, 0.37, 0.65)
-            cr.set_line_width(3.0)
-            cr.arc(cx, cy, ICON_SIZE / 2.0 + 4.0, 0, 2 * math.pi)
-            cr.stroke()
-        elif st == "error":
-            cr.set_source_rgba(0.94, 0.27, 0.27, 0.65)
-            cr.set_line_width(3.0)
-            cr.arc(cx, cy, ICON_SIZE / 2.0 + 4.0, 0, 2 * math.pi)
-            cr.stroke()
-        else:
-            cr.set_source_rgba(1.0, 0.42, 0.22, 0.24)
-            cr.set_line_width(2.0)
-            cr.arc(cx, cy, ICON_SIZE / 2.0 + 3.0, 0, 2 * math.pi)
-            cr.stroke()
+        elif st == "working":
+            # Soft warm motion trail fading behind the teardrop tip
+            for i, a in ((3, 0.10), (2, 0.18), (1, 0.28)):
+                _trace_teardrop(cr, cx + i * 2.8, cy + i * 2.8, size * (1.0 - i * 0.06))
+                cr.set_source_rgba(1.0, 0.44, 0.24, a)
+                cr.fill()
 
-        rad = ICON_SIZE / 2.0
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
-        cr.arc(cx, cy, rad, 0, 2 * math.pi)
+        # Subtle dark drop shadow for crisp visibility over light or dark apps
+        _trace_teardrop(cr, cx, cy + 2.5, size)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.26)
         cr.fill()
-        cr.set_source_rgba(0.06, 0.09, 0.16, 0.14)
-        cr.set_line_width(1.2)
-        cr.arc(cx, cy, rad, 0, 2 * math.pi)
+
+        # 2. Teardrop fill
+        rgb = _TEARDROP_COLORS.get(st, _TEARDROP_COLORS["idle"])
+        _trace_teardrop(cr, cx, cy, size)
+        cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 1.0)
+        cr.fill_preserve()
+
+        # 3. Diagonal white shimmer sweep clipped inside the teardrop when thinking
+        if st == "thinking":
+            cr.save()
+            cr.clip_preserve()
+            sx = cx - size * 1.4 + phase * (size * 3.0)
+            pat = cairo.LinearGradient(sx - 10, cy - size, sx + 14, cy + size)
+            pat.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.0)
+            pat.add_color_stop_rgba(0.5, 1.0, 1.0, 1.0, 0.62)
+            pat.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+            cr.set_source(pat)
+            cr.paint()
+            cr.restore()
+            _trace_teardrop(cr, cx, cy, size)
+
+        # Glossy droplet highlight inside idle / listening / working
+        if st in ("idle", "listening", "working", "thinking"):
+            cr.save()
+            cr.translate(cx - 2.0, cy - 1.5)
+            cr.rotate(-0.65)
+            cr.scale(1.0, 0.62)
+            cr.arc(0, -4.5, 5.5, 0, 2 * math.pi)
+            cr.set_source_rgba(1.0, 0.85, 0.78, 0.42)
+            cr.fill()
+            cr.restore()
+            _trace_teardrop(cr, cx, cy, size)
+
+        # 4. Crisp white outline
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+        cr.set_line_width(3.0)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
         cr.stroke()
 
-        lw = logo_buf.get_width()
-        lh = logo_buf.get_height()
-        Gdk.cairo_set_source_pixbuf(cr, logo_buf, cx - lw / 2.0, cy - lh / 2.0)
-        cr.paint()
+        # 5. State glyphs inside the teardrop: pause (||), error (!), done (check)
+        gcx, gcy = cx + 1.5, cy + 2.0
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        if st == "paused":
+            cr.set_line_width(3.4)
+            cr.move_to(gcx - 4.0, gcy - 5.5)
+            cr.line_to(gcx - 4.0, gcy + 5.5)
+            cr.move_to(gcx + 4.0, gcy - 5.5)
+            cr.line_to(gcx + 4.0, gcy + 5.5)
+            cr.stroke()
+        elif st == "error":
+            cr.set_line_width(3.4)
+            cr.move_to(gcx, gcy - 7.5)
+            cr.line_to(gcx, gcy + 1.5)
+            cr.stroke()
+            cr.arc(gcx, gcy + 6.5, 1.9, 0, 2 * math.pi)
+            cr.fill()
+        elif st == "done":
+            cr.set_line_width(3.2)
+            cr.move_to(gcx - 6.0, gcy + 0.5)
+            cr.line_to(gcx - 1.5, gcy + 5.2)
+            cr.line_to(gcx + 7.0, gcy - 5.2)
+            cr.stroke()
         return False
 
     area.connect("draw", draw_logo)
@@ -614,18 +726,20 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
 
 def _run_tk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     """Native always-on-top hovering HERMES logo + drawer on Windows via stdlib tkinter."""
+    import time as _time
     import tkinter as tk
 
     load_credentials()
     cfg_path = Path(config_path).expanduser() if config_path else CONFIG_PATHS[0]
     cfg = load_config(cfg_path if cfg_path.exists() else None)
-    _log(f"desktop start os=windows backend=tkinter tier={cfg.tier} setup_complete={cfg.setup_complete}")
+    _log(f"desktop start os=windows backend=tkinter setup_complete={cfg.setup_complete}")
 
     brain_proc = _start_managed_brain()
     stop_updates = threading.Event()
     state_holder: dict[str, object] = {
         "voice": "idle",
         "phase": 0.0,
+        "error_at": -10.0,
         "drawer_open": False,
         "update_available": False,
         "update_tag": "",
@@ -678,6 +792,8 @@ def _run_tk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         state_holder["toast_after"] = root.after(3400, lambda: toast_lbl.pack_forget())
 
     def on_voice_state(st: str) -> None:
+        if st == "error" and state_holder["voice"] != "error":
+            state_holder["error_at"] = _time.monotonic()
         state_holder["voice"] = st
 
     # Hovering logo toast ONLY fires for valid executed commands (never chatter or noise).
@@ -775,55 +891,61 @@ def _run_tk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
     canvas = tk.Canvas(root, width=CANVAS_SIZE, height=CANVAS_SIZE, bg=trans_color, highlightthickness=0)
     canvas.pack(side="right")
 
-    logo_img = None
-    try:
-        from PIL import Image, ImageTk  # type: ignore
-
-        pil_im = Image.open(SYMBOL_PATH).convert("RGBA").resize((ICON_SIZE - 8, ICON_SIZE - 8))
-        logo_img = ImageTk.PhotoImage(pil_im)
-    except Exception:
-        try:
-            raw_img = tk.PhotoImage(file=str(SYMBOL_PATH))
-            scale = max(1, raw_img.width() // (ICON_SIZE - 8))
-            logo_img = raw_img.subsample(scale, scale)
-        except Exception:
-            logo_img = None
-
     def draw_logo() -> None:
         canvas.delete("all")
-        cx = cy = CANVAS_SIZE / 2.0
         st = str(state_holder["voice"])
         phase = float(state_holder["phase"])
-        rad = ICON_SIZE / 2.0
-        ring_color = "#ff6b35"
-        if st == "listening":
-            r = rad + 3 + (phase * 12)
-            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring_color, width=2.5)
-        elif st in ("thinking", "working"):
-            canvas.create_arc(
-                cx - rad - 5,
-                cy - rad - 5,
-                cx + rad + 5,
-                cy + rad + 5,
-                start=phase * 360,
-                extent=190,
-                style="arc",
-                outline="#ff7a3c",
-                width=3,
-            )
-        elif st == "done":
-            canvas.create_oval(cx - rad - 4, cy - rad - 4, cx + rad + 4, cy + rad + 4, outline="#22c55e", width=3)
-        elif st == "error":
-            canvas.create_oval(cx - rad - 4, cy - rad - 4, cx + rad + 4, cy + rad + 4, outline="#ef4444", width=3)
-        else:
-            canvas.create_oval(cx - rad - 3, cy - rad - 3, cx + rad + 3, cy + rad + 3, outline="#ff6b35", width=1.8)
+        shake = _error_shake_offset(_time.monotonic() - float(state_holder["error_at"])) if st == "error" else 0.0
+        cx = CANVAS_SIZE / 2.0 + shake
+        cy = CANVAS_SIZE / 2.0
+        size = 21.0
 
-        canvas.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill="#ffffff", outline="#d0d7de", width=1.2)
-        if logo_img is not None:
-            canvas.create_image(cx, cy, image=logo_img)
-        else:
-            canvas.create_text(cx, cy, text="H", fill="#111827", font=("Segoe UI", 18, "bold"))
-        state_holder["phase"] = (phase + 0.04) % 1.0
+        # Concentric expanding rings when listening
+        if st == "listening":
+            for k in (0.0, 0.36, 0.72):
+                p = (phase + k) % 1.0
+                r = 22.0 + p * 22.0
+                col = "#ff683a" if p < 0.45 else ("#a0462c" if p < 0.78 else "#5a2b20")
+                canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=2.8)
+        elif st == "working":
+            for i, col in ((2, "#8f3f2a"), (1, "#c95331")):
+                trail = [c for pt in _teardrop_polygon(cx + i * 3.0, cy + i * 3.0, size * (1.0 - i * 0.07)) for c in pt]
+                canvas.create_polygon(trail, fill=col, outline="")
+
+        fill_map = {
+            "paused": "#f5a623",
+            "error": "#f43f5e",
+        }
+        fill_col = fill_map.get(st, "#ff683a")
+        pts = [c for pt in _teardrop_polygon(cx, cy, size) for c in pt]
+        canvas.create_polygon(pts, fill=fill_col, outline="#ffffff", width=3, smooth=True)
+
+        # Shimmer stripe for thinking state
+        if st == "thinking":
+            off = -10.0 + phase * 26.0
+            canvas.create_line(cx + off - 6, cy - 11, cx + off + 6, cy + 12, fill="#ffd7c7", width=5, capstyle="round")
+            canvas.create_polygon(pts, fill="", outline="#ffffff", width=3, smooth=True)
+
+        gcx, gcy = cx + 1.5, cy + 2.0
+        if st == "paused":
+            canvas.create_line(gcx - 4, gcy - 5, gcx - 4, gcy + 5, fill="#ffffff", width=3.2, capstyle="round")
+            canvas.create_line(gcx + 4, gcy - 5, gcx + 4, gcy + 5, fill="#ffffff", width=3.2, capstyle="round")
+        elif st == "error":
+            canvas.create_line(gcx, gcy - 7, gcx, gcy + 1.5, fill="#ffffff", width=3.2, capstyle="round")
+            canvas.create_oval(gcx - 2, gcy + 4.5, gcx + 2, gcy + 8.5, fill="#ffffff", outline="")
+        elif st == "done":
+            canvas.create_line(
+                gcx - 6,
+                gcy + 0.5,
+                gcx - 1.5,
+                gcy + 5.2,
+                gcx + 7,
+                gcy - 5.2,
+                fill="#ffffff",
+                width=3.2,
+                capstyle="round",
+            )
+        state_holder["phase"] = (phase + 0.035) % 1.0
         root.after(45, draw_logo)
 
     drag = {"x": 0, "y": 0, "moved": False}

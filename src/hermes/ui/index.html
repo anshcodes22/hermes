@@ -368,15 +368,14 @@
           <div class="step-segs">
             <div class="step-seg active" id="seg1"></div>
             <div class="step-seg" id="seg2"></div>
-            <div class="step-seg" id="seg3"></div>
           </div>
-          <div class="step-lbl" id="stepLbl">Step 1 of 3</div>
+          <div class="step-lbl" id="stepLbl">Step 1 of 2</div>
         </div>
 
         <!-- Step 1: Provider & Auto-saved API Key -->
         <div id="wizStep1">
           <h1 class="wiz-title">Set up HERMES</h1>
-          <p class="wiz-sub">Pick your AI provider and paste your API key. It is stored securely on this device in <code>~/.config/hermes/.env</code> and used for voice and desktop tasks.</p>
+          <p class="wiz-sub">Pick your AI provider and paste your API key. It is stored securely on this device in <code>~/.config/hermes/.env</code> and used for voice, screen-click, and smart tasks.</p>
           <div class="input-row">
             <select id="wizVendor" class="wiz-select">
               <option value="openai">OpenAI</option>
@@ -390,37 +389,15 @@
           </div>
           <div class="save-pill" id="wizKeyStatus">Paste your key — it saves automatically.</div>
           <div class="wiz-actions">
-            <span class="step-lbl" id="wizProviderHint">Voice + tasks ready</span>
+            <span class="step-lbl" id="wizProviderHint">Voice + click ready</span>
             <button class="cta" id="wizNext1">Continue</button>
           </div>
         </div>
 
-        <!-- Step 2: Choose Tier (default Tier 2) -->
+        <!-- Step 2: Voice ready -->
         <div id="wizStep2" class="hidden">
-          <h1 class="wiz-title">Choose a tier</h1>
-          <p class="wiz-sub">Tier 2 is selected by default — fast voice &amp; everyday tasks without heavy multi-step processing. You can change this anytime in Settings.</p>
-          <div class="tier-card" data-wiz-tier="1">
-            <div class="tier-head"><span>Tier 1 — Instant</span><span class="badge">NO AI</span></div>
-            <div class="tier-desc">Zero-latency app launching, tabs, scrolling, and shortcuts only.</div>
-          </div>
-          <div class="tier-card selected" data-wiz-tier="2">
-            <div class="tier-head"><span>Tier 2 — Everyday</span><span class="badge coral">DEFAULT</span></div>
-            <div class="tier-desc">Instant commands plus voice-driven everyday tasks without very complex routing.</div>
-          </div>
-          <div class="tier-card" data-wiz-tier="3">
-            <div class="tier-head"><span>Tier 3 — Full</span><span class="badge">PRO</span></div>
-            <div class="tier-desc">Full planner, fallback retries, and complex multi-step tasks.</div>
-          </div>
-          <div class="wiz-actions">
-            <button class="cta ghost" id="wizBack2">Back</button>
-            <button class="cta" id="wizNext2">Continue</button>
-          </div>
-        </div>
-
-        <!-- Step 3: Voice ready -->
-        <div id="wizStep3" class="hidden">
           <h1 class="wiz-title">Voice-first control</h1>
-          <p class="wiz-sub">HERMES runs quietly as a small hovering logo on your screen. Click the logo to slide open <strong>Settings</strong> or <strong>Exit</strong> — no terminal needed.</p>
+          <p class="wiz-sub">HERMES hovers cleanly on your screen with animated status rings. Click it to open <strong>Settings</strong> or <strong>Exit</strong> — all features are enabled automatically.</p>
           <div class="key-card" style="margin-bottom:12px;">
             <div class="section-lbl" style="margin:0 0 6px;"><span>Speech-to-text</span><span class="badge ok">VOICE READY</span></div>
             <select id="wizStt" class="full-w">
@@ -432,7 +409,7 @@
             </select>
           </div>
           <div class="wiz-actions">
-            <button class="cta ghost" id="wizBack3">Back</button>
+            <button class="cta ghost" id="wizBack2">Back</button>
             <button class="cta" id="wizFinish">Finish &amp; Start HERMES</button>
           </div>
         </div>
@@ -474,23 +451,18 @@
           <span class="hotkey" id="verBadge">v1.0.0</span>
         </div>
 
-        <!-- Tier Segmented Control -->
+        <!-- Capabilities List (all enabled by default, zero tiers) -->
         <div class="section-lbl" style="margin-top:0;">
-          <span>Performance Tier</span>
+          <span>What HERMES Can Do</span>
           <span id="brainBadge" class="badge">Standalone</span>
         </div>
-        <div class="seg" role="group" aria-label="Performance tier">
-          <button data-tier="1">Tier 1</button>
-          <button data-tier="2" class="active">Tier 2</button>
-          <button data-tier="3">Tier 3</button>
-        </div>
-        <p class="tier-hint" id="tierHint">Includes all of Tier 1 (instant commands) plus everyday AI voice tasks.</p>
-
-        <!-- Tier Functionality Breakdown -->
-        <div class="tier-matrix" id="tierMatrix">
-          <div class="tier-row" data-tier-info="1"><strong>Tier 1 — Instant:</strong> Zero-latency offline app/folder opening, browser tabs, scrolling, copy/paste, and shortcuts (English &amp; Spanish). No AI calls.</div>
-          <div class="tier-row active" data-tier-info="2"><strong>Tier 2 — Everyday (Default):</strong> Includes <strong>all of Tier 1</strong> plus voice AI in any language (English, Hindi, Hinglish, etc.), smart folder lookup, focus existing open apps, websites, short answers, and ignoring background chatter.</div>
-          <div class="tier-row" data-tier-info="3"><strong>Tier 3 — Full Brain:</strong> Includes <strong>all of Tier 1 &amp; 2</strong> plus full brain connection, screen vision, element clicking, typing, multi-step tasks, and fallback models.</div>
+        <div class="tier-matrix" id="capabilitiesList">
+          <div class="tier-row"><strong>Open websites &amp; pick browser (0 AI calls):</strong> &ldquo;open YouTube&rdquo;, &ldquo;open Gmail&rdquo;, &ldquo;open YouTube in Chrome&rdquo;, &ldquo;open GitHub in Brave&rdquo;.</div>
+          <div class="tier-row"><strong>Open apps &amp; folders (0 AI calls):</strong> &ldquo;open Brave&rdquo; (focuses existing window first), &ldquo;open Downloads&rdquo;, &ldquo;open Documents&rdquo;, &ldquo;open Project Hub&rdquo;, &ldquo;open calculator&rdquo;, &ldquo;open terminal&rdquo;, &ldquo;open VS Code&rdquo;.</div>
+          <div class="tier-row"><strong>Scroll, edit &amp; tabs (0 AI calls):</strong> &ldquo;scroll down/up&rdquo;, &ldquo;scroll to top/bottom&rdquo;, &ldquo;copy&rdquo;, &ldquo;paste&rdquo;, &ldquo;cut&rdquo;, &ldquo;undo&rdquo;, &ldquo;redo&rdquo;, &ldquo;select all&rdquo;, &ldquo;save&rdquo;, &ldquo;find&rdquo;, &ldquo;new tab&rdquo;, &ldquo;close tab&rdquo;, &ldquo;next/previous tab&rdquo;, &ldquo;reload&rdquo;, &ldquo;zoom in/out&rdquo;.</div>
+          <div class="tier-row"><strong>Dictation typing (0 AI calls):</strong> &ldquo;type hello world&rdquo;, &ldquo;start typing &lt;your text&gt;&rdquo;.</div>
+          <div class="tier-row"><strong>Click on screen (AI vision):</strong> &ldquo;click Gmail&rdquo;, &ldquo;click Compose&rdquo;, &ldquo;double click &lt;item&gt;&rdquo;, &ldquo;right click &lt;item&gt;&rdquo; — takes a screenshot only when asked to click a UI element.</div>
+          <div class="tier-row"><strong>Multilingual Q&amp;A &amp; smart fallback (AI):</strong> Understands English, Hindi, Hinglish, and more; silently ignores random background chatter.</div>
         </div>
 
         <div class="divider"></div>
@@ -564,16 +536,8 @@ const DEFAULTS = {
   ollama:     { provider: 'ollama:qwen2.5vl:3b', stt: 'whisper-local', placeholder: 'No API key required', hint: 'Runs locally via Ollama' },
 };
 
-const TIER_HINTS = {
-  1: 'Instant commands only (open apps, tabs, scroll, shortcuts) — zero AI calls.',
-  2: 'Includes all of Tier 1 (instant commands) plus everyday AI voice tasks.',
-  3: 'Full planner, fallback retries, and complex multi-step tasks.',
-};
-
-let state = { tier: 2, setup_complete: false, keys_present: {}, settings: {}, voice: { active: false, state: 'idle' } };
+let state = { setup_complete: false, keys_present: {}, settings: {}, voice: { active: false, state: 'idle' } };
 let wizStep = 1;
-let wizTier = 2;
-let setTier = 2;
 
 const $ = (id) => document.getElementById(id);
 
@@ -636,19 +600,12 @@ function syncSetVendorUI() {
 
 function setWizStep(n) {
   wizStep = n;
-  [1, 2, 3].forEach(i => {
+  [1, 2].forEach(i => {
     $('wizStep' + i).classList.toggle('hidden', i !== n);
     const seg = $('seg' + i);
     seg.className = 'step-seg' + (i < n ? ' done' : (i === n ? ' active' : ''));
   });
-  $('stepLbl').textContent = `Step ${n} of 3`;
-}
-
-function setTierUI(tier) {
-  setTier = Number(tier) || 2;
-  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('active', Number(b.dataset.tier) === setTier));
-  document.querySelectorAll('[data-tier-info]').forEach(r => r.classList.toggle('active', Number(r.dataset.tierInfo) === setTier));
-  $('tierHint').textContent = TIER_HINTS[setTier] || TIER_HINTS[2];
+  $('stepLbl').textContent = `Step ${n} of 2`;
 }
 
 function renderBrain(running) {
@@ -746,33 +703,21 @@ $('setVendor').onchange = () => {
 document.querySelectorAll('.hero-pill').forEach(p => {
   p.onclick = () => { $('wizVendor').value = p.dataset.wizVendor; syncWizVendorUI(); };
 });
-document.querySelectorAll('[data-wiz-tier]').forEach(c => {
-  c.onclick = () => {
-    wizTier = Number(c.dataset.wizTier);
-    document.querySelectorAll('[data-wiz-tier]').forEach(x => x.classList.toggle('selected', x === c));
-  };
-});
 $('wizNext1').onclick = async () => {
   if ($('wizKey').value.trim()) await autoSaveKey($('wizVendor').value, $('wizKey').value, $('wizKeyStatus'));
   setWizStep(2);
 };
 $('wizBack2').onclick = () => setWizStep(1);
-$('wizNext2').onclick = () => setWizStep(3);
-$('wizBack3').onclick = () => setWizStep(2);
 $('wizFinish').onclick = async () => {
   const v = $('wizVendor').value;
   const d = DEFAULTS[v] || DEFAULTS.openai;
   if ($('wizKey').value.trim()) await autoSaveKey(v, $('wizKey').value, $('wizKeyStatus'));
   await api('/api/setup/complete', {
     method: 'POST',
-    body: JSON.stringify({ tier: wizTier, provider: d.provider, stt: $('wizStt').value }),
+    body: JSON.stringify({ provider: d.provider, stt: $('wizStt').value }),
   });
   await loadState('settings');
 };
-
-document.querySelectorAll('.seg button').forEach(b => {
-  b.onclick = () => setTierUI(b.dataset.tier);
-});
 
 $('btnMic').onclick = async () => {
   try {
@@ -798,7 +743,6 @@ $('btnSave').onclick = async () => {
     await api('/api/settings', {
       method: 'POST',
       body: JSON.stringify({
-        tier: setTier,
         provider: $('setProvider').value.trim(),
         stt: $('setStt').value,
       }),
@@ -859,9 +803,6 @@ async function loadState(viewOverride) {
   $('setVendor').value = v;
   $('setProvider').value = s.provider || DEFAULTS.openai.provider;
   $('setStt').value = s.stt || DEFAULTS[v].stt;
-  wizTier = Number(s.tier) || 2;
-  document.querySelectorAll('[data-wiz-tier]').forEach(x => x.classList.toggle('selected', Number(x.dataset.wizTier) === wizTier));
-  setTierUI(s.tier || 2);
   renderKeyChips();
   syncWizVendorUI();
   syncSetVendorUI();

@@ -83,10 +83,15 @@ def read_log_entries(limit: int = 100) -> list[dict[str, str]]:
         if not m:
             continue
         ts, msg = m.group(1), m.group(2)
-        if msg.startswith("voice heard "):
+        if msg.startswith("voice heard"):
             kind = "heard"
         elif (
-            msg.startswith("voice[done]") or msg.startswith("tier2 llm action:") or msg.startswith("tier3 llm action:")
+            msg.startswith("voice[done]")
+            or msg.startswith("local command")
+            or msg.startswith("vision click result:")
+            or msg.startswith("ai action:")
+            or msg.startswith("tier2 llm action:")
+            or msg.startswith("tier3 llm action:")
         ):
             kind = "executed"
         elif "ignored" in msg:
@@ -556,6 +561,430 @@ def _send_windows_scroll(dy: int) -> tuple[bool, str]:
     backend = WindowsBackend()
     backend.post(OSEvent(kind="scroll", dy=dy))
     return True, "scrolled"
+
+
+_SITE_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "mail": "https://mail.google.com",
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "linkedin": "https://www.linkedin.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "reddit": "https://www.reddit.com",
+    "chatgpt": "https://chatgpt.com",
+    "openai": "https://chatgpt.com",
+    "claude": "https://claude.ai",
+    "gemini": "https://gemini.google.com",
+    "perplexity": "https://www.perplexity.ai",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+    "netflix": "https://www.netflix.com",
+    "spotify": "https://open.spotify.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "drive": "https://drive.google.com",
+    "googledrive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "googledocs": "https://docs.google.com",
+    "sheets": "https://sheets.google.com",
+    "slides": "https://slides.google.com",
+    "calendar": "https://calendar.google.com",
+    "meet": "https://meet.google.com",
+    "maps": "https://maps.google.com",
+    "googlemaps": "https://maps.google.com",
+    "outlook": "https://outlook.live.com",
+    "amazon": "https://www.amazon.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "notion": "https://www.notion.so",
+    "slack": "https://app.slack.com",
+    "discord": "https://discord.com/app",
+    "figma": "https://www.figma.com",
+}
+
+_OPEN_IN_BROWSER_RE = re.compile(
+    r"^(?:please\s+|hey\s+hermes[,\s]+|hermes[,\s]+)?(?:open|launch|go\s+to)\s+(.+?)\s+(?:in|on|using|with)\s+"
+    r"(chrome|google\s+chrome|brave|brave\s+browser|firefox|edge|microsoft\s+edge|chromium)[.!]*$",
+    re.IGNORECASE,
+)
+_OPEN_SITE_RE = re.compile(
+    r"^(?:please\s+|hey\s+hermes[,\s]+|hermes[,\s]+)?(?:open|launch|go\s+to)\s+(?:the\s+)?(.+?)[.!]*$",
+    re.IGNORECASE,
+)
+_TYPE_CMD_RE = re.compile(
+    r"^(?:please\s+|hey\s+hermes[,\s]+|hermes[,\s]+)?(?:start\s+typing|type(?:\s+out)?|write)\s+(.+)$",
+    re.IGNORECASE,
+)
+_CLICK_CMD_RE = re.compile(
+    r"^(?:please\s+|hey\s+hermes[,\s]+|hermes[,\s]+)?(?:(double|right)[\s-]+)?(?:click|tap|hit)(?:\s+on)?(?:\s+the)?\s+(.+?)[.!]*$",
+    re.IGNORECASE,
+)
+
+
+def _find_browser_binary(browser_name: str) -> str | None:
+    key = _norm_name(browser_name)
+    alias_map = {
+        "chrome": "chrome",
+        "googlechrome": "chrome",
+        "brave": "brave",
+        "bravebrowser": "brave",
+        "firefox": "firefox",
+        "edge": "edge",
+        "microsoftedge": "edge",
+        "chromium": "chrome",
+    }
+    alias = alias_map.get(key, key)
+    for exe in _APP_ALIASES.get(alias, ()):
+        if exe == "xdg-open":
+            continue
+        if shutil.which(exe):
+            return exe
+    if sys.platform == "win32":
+        win_paths = {
+            "chrome": [
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            ],
+            "brave": [
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+                os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ],
+            "edge": [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ],
+            "firefox": [r"C:\Program Files\Mozilla Firefox\firefox.exe"],
+        }
+        for path in win_paths.get(alias, ()):
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def _resolve_site_url(label: str) -> str | None:
+    raw = (label or "").strip().strip("\"'")
+    if raw.startswith(("http://", "https://")):
+        return raw
+    norm = _norm_name(raw)
+    if norm in _SITE_URLS:
+        return _SITE_URLS[norm]
+    if re.fullmatch(r"[a-zA-Z0-9-]+\.(?:com|org|net|io|dev|ai|in|co|edu|gov)(?:/\S*)?", raw):
+        return f"https://{raw}"
+    return None
+
+
+def _type_text_local(text: str) -> tuple[bool, str]:
+    """Type dictated text into the currently focused field locally (zero LLM call)."""
+    clean = (text or "").strip()
+    if not clean:
+        return False, "Nothing to type"
+    if len(clean) > 500:
+        clean = clean[:500]
+    if sys.platform == "win32":
+        try:
+            from ..act.events import OSEvent
+            from ..act.windows import WindowsBackend
+
+            backend = WindowsBackend()
+            backend.post(OSEvent(kind="unicode", text=clean))
+            return True, f"Typed: {clean[:36]}"
+        except Exception as exc:
+            return False, f"Typing failed: {str(exc)[:80]}"
+    xdotool = shutil.which("xdotool")
+    if not xdotool:
+        return False, "Install xdotool to type"
+    subprocess.Popen(
+        [xdotool, "type", "--clearmodifiers", "--delay", "12", "--", clean],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return True, f"Typed: {clean[:36]}"
+
+
+def _try_local_command(text: str) -> tuple[bool, str] | None:
+    """Handle common commands 100% locally with zero LLM API calls.
+
+    Covers:
+    - ``open <site> in <browser>`` (e.g. ``open YouTube in Chrome``)
+    - ``open <popular site>`` (e.g. ``open YouTube``, ``open Gmail``)
+    - ``type <text>`` / ``start typing <text>``
+    Returns ``None`` if not matched locally.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    m_type = _TYPE_CMD_RE.match(raw)
+    if m_type:
+        return _type_text_local(m_type.group(1))
+
+    m_in = _OPEN_IN_BROWSER_RE.match(raw)
+    if m_in:
+        site_lbl, browser_lbl = m_in.group(1).strip(), m_in.group(2).strip()
+        url = _resolve_site_url(site_lbl)
+        if url:
+            browser_bin = _find_browser_binary(browser_lbl)
+            if browser_bin:
+                subprocess.Popen([browser_bin, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                bname = Path(browser_bin).stem.replace("-browser", "").capitalize()
+                return True, f"Opened {site_lbl} in {bname}"
+            return False, f"Browser not found: {browser_lbl}"
+
+    m_site = _OPEN_SITE_RE.match(raw)
+    if m_site:
+        site_lbl = m_site.group(1).strip()
+        url = _resolve_site_url(site_lbl)
+        if url:
+            ok, msg = _launch_resolved("url", url)
+            return (True, f"Opened {site_lbl}") if ok else (False, msg)
+
+    return None
+
+
+def _parse_click_command(text: str) -> tuple[str, str, bool] | None:
+    """Return ``(target_label, button, double)`` for screenshot-click voice commands."""
+    m = _CLICK_CMD_RE.match((text or "").strip())
+    if not m:
+        return None
+    mod = (m.group(1) or "").lower()
+    target = (m.group(2) or "").strip().strip("\"'")
+    if not target or target.lower() in ("here", "there", "it", "that"):
+        return None
+    button = "right" if mod == "right" else "left"
+    return (target, button, mod == "double")
+
+
+def _capture_screenshot_png() -> tuple[bytes, int, int] | None:
+    """Capture the primary screen as ``(png_bytes, width, height)`` on Linux or Windows."""
+    import io
+    import tempfile
+
+    def _encode_pil(img) -> tuple[bytes, int, int]:
+        orig_w, orig_h = img.size
+        # Downscale wide captures slightly for faster & cheaper free-tier vision calls
+        if orig_w > 1280:
+            scale = 1280.0 / orig_w
+            send_img = img.resize((1280, max(1, int(orig_h * scale))))
+        else:
+            send_img = img
+        buf = io.BytesIO()
+        send_img.save(buf, format="PNG")
+        return buf.getvalue(), orig_w, orig_h
+
+    try:
+        from PIL import ImageGrab  # type: ignore
+
+        return _encode_pil(ImageGrab.grab())
+    except Exception:
+        pass
+
+    if sys.platform != "win32":
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tmp_path = tf.name
+        try:
+            for cmd in (
+                ["scrot", "-o", tmp_path],
+                ["gnome-screenshot", "-f", tmp_path],
+                ["grim", tmp_path],
+            ):
+                if not shutil.which(cmd[0]):
+                    continue
+                res = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0, check=False
+                )
+                if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 100:
+                    data = Path(tmp_path).read_bytes()
+                    try:
+                        from PIL import Image  # type: ignore
+
+                        with Image.open(io.BytesIO(data)) as im:
+                            return _encode_pil(im.convert("RGB"))
+                    except Exception:
+                        # Fallback PNG IHDR width/height reader (no PIL needed)
+                        if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+                            w, h = struct.unpack(">II", data[16:24])
+                            return data, w, h
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return None
+
+
+def _validate_click_point(action_obj: dict[str, object]) -> tuple[float, float] | None:
+    """Validate normalized ``0..1`` vision click coordinates."""
+    if str(action_obj.get("action") or "").strip().lower() != "click":
+        return None
+    try:
+        nx = float(action_obj.get("x"))  # type: ignore[arg-type]
+        ny = float(action_obj.get("y"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+        return None
+    return (nx, ny)
+
+
+def _vision_find_point(png_bytes: bytes, target: str, cfg: Config) -> dict[str, object]:
+    """Ask the configured vision LLM where ``target`` sits on the screenshot."""
+    import base64
+
+    spec = _effective_llm_spec(cfg)
+    vendor, _, model = spec.partition(":")
+    vendor = vendor.lower().strip()
+    model = model.strip()
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    prompt = (
+        f'Locate the UI element matching "{target}" in this screenshot. '
+        "Reply with ONLY one compact JSON object:\n"
+        '- If found: {"action":"click","x":0.50,"y":0.50,"note":"Clicked ..."}\n'
+        "  (x and y are normalized floats from 0.0 to 1.0 pointing at the center of the element.)\n"
+        f'- If NOT visible: {{"action":"not_found","note":"Can\'t find {target}"}}\n'
+        "No markdown, no extra text."
+    )
+
+    if vendor == "gemini":
+        key = cfg.api_key("gemini")
+        if not key:
+            raise RuntimeError("GEMINI_API_KEY not set")
+        m = model or DEFAULT_GEMINI_MODEL
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/png", "data": b64}},
+                    ]
+                }
+            ],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 120},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        reply = " ".join(str(p.get("text") or "") for p in parts).strip()
+    elif vendor == "openai":
+        key = cfg.api_key("openai")
+        if not key:
+            raise RuntimeError("OPENAI_API_KEY not set")
+        m = model or "gpt-4o-mini"
+        payload = {
+            "model": m,
+            "max_tokens": 120,
+            "temperature": 0.0,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ],
+                }
+            ],
+        }
+        req = urllib.request.Request(
+            "https://api.openai.com/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or [{}]
+        reply = str((choices[0].get("message") or {}).get("content") or "").strip()
+    elif vendor == "anthropic":
+        key = cfg.api_key("anthropic")
+        if not key:
+            raise RuntimeError("ANTHROPIC_API_KEY not set")
+        m = model or "claude-sonnet-4-5"
+        payload = {
+            "model": m,
+            "max_tokens": 120,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        }
+        req = urllib.request.Request(
+            "https://api.anthropic.com/v1/messages",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        blocks = data.get("content") or []
+        reply = " ".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict)).strip()
+    else:
+        raise RuntimeError(f"Vision click requires Gemini, OpenAI, or Claude (got {spec})")
+
+    parsed = _extract_json_object(reply)
+    return parsed if parsed is not None else {"action": "not_found", "note": f"Can't find {target}"}
+
+
+def _click_screen_point(
+    nx: float, ny: float, width: int, height: int, *, button: str = "left", double: bool = False
+) -> tuple[bool, str]:
+    """Click normalized ``(nx, ny)`` on Linux (xdotool) or Windows (SendInput)."""
+    px = max(0, min(width - 1, int(round(nx * width))))
+    py = max(0, min(height - 1, int(round(ny * height))))
+    if sys.platform == "win32":
+        from ..act.events import OSEvent
+        from ..act.windows import WindowsBackend
+
+        backend = WindowsBackend()
+        backend.post(OSEvent(kind="mouse_move", x=px, y=py))
+        clicks = 2 if double else 1
+        for _ in range(clicks):
+            backend.post(OSEvent(kind="mouse_down", button=button))
+            backend.post(OSEvent(kind="mouse_up", button=button))
+        return True, f"Clicked ({px}, {py})"
+    xdotool = shutil.which("xdotool")
+    if not xdotool:
+        return False, "Install xdotool to click"
+    btn = "3" if button == "right" else "1"
+    argv = [xdotool, "mousemove", str(px), str(py), "click"]
+    if double:
+        argv.extend(["--repeat", "2"])
+    argv.append(btn)
+    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True, f"Clicked ({px}, {py})"
+
+
+def _run_screenshot_click(target: str, button: str, double: bool, cfg: Config) -> tuple[bool, str]:
+    """Capture screenshot, locate ``target`` via vision API, and click it locally."""
+    shot = _capture_screenshot_png()
+    if shot is None:
+        return False, "Screenshot capture unavailable"
+    png_bytes, width, height = shot
+    _log(f"vision click screenshot={width}x{height} bytes={len(png_bytes)} target={target!r}")
+    res = _vision_find_point(png_bytes, target, cfg)
+    _log(f"vision click result: {res}")
+    pt = _validate_click_point(res)
+    if pt is None:
+        return False, str(res.get("note") or f"Can't find {target}")[:80]
+    ok, msg = _click_screen_point(pt[0], pt[1], width, height, button=button, double=double)
+    if not ok:
+        return False, msg
+    return True, str(res.get("note") or f"Clicked {target}")[:80]
 
 
 def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
@@ -1031,7 +1460,7 @@ class VoiceController:
                     proc.kill()  # type: ignore[union-attr]
                 except Exception:
                     pass
-        self._set_state("idle", note="Voice paused")
+        self._set_state("paused", note="Voice paused")
 
     def toggle(self) -> bool:
         if self.status()["active"]:
@@ -1124,33 +1553,60 @@ class VoiceController:
                     self._state = "idle"
 
     def _dispatch_command(self, text: str, cfg: Config) -> tuple[bool, str]:
-        """Run Tier 1 instant matching first; in Tier 2/3 fall back to LLM action planning."""
+        """Unified command dispatcher (all capabilities enabled, no tiers).
+
+        Zero extra LLM API calls for:
+        - ``open <site> in <browser>`` and popular websites (YouTube, Gmail, etc.)
+        - ``type <text>`` / ``start typing <text>``
+        - ``instant.match()`` (scroll, copy, paste, cut, undo, redo, tabs, zoom,
+          shortcuts, local apps with focus-existing-window, local folders)
+
+        Calls the AI API ONLY for:
+        - Screenshot-to-click tasks (``click Gmail``, ``click Compose``)
+        - Unmatched natural-language / Hindi / Hinglish commands or questions
+        """
+        # 1. Local zero-API commands: "open <site> in <browser>", popular sites, "type <text>"
+        local = _try_local_command(text)
+        if local is not None:
+            _log(f"local command (0 LLM call): {text!r} -> {local}")
+            return local
+
+        # 2. Local zero-API instant grammar: scroll, copy, paste, shortcuts, apps, folders
         intent = instant.match(text, platform=_current_os(), app=None)
         if intent is not None:
             try:
                 lines = instant.plan(intent, 1280, 720, (640, 360))
                 ok, note = _execute_instant_lines(lines)
-                if ok or cfg.tier < 2:
+                if ok:
                     return ok, note
-                _log(f"tier1 miss ({note}); falling back to tier{cfg.tier} llm")
-            except instant.InstantError as exc:
-                if cfg.tier < 2:
-                    return False, str(exc)
+                _log(f"local instant miss ({note}); falling back to AI")
+            except instant.InstantError:
+                pass
 
-        if cfg.tier >= 2:
-            spec = _effective_llm_spec(cfg)
-            _log(f"tier{cfg.tier} llm plan via {spec}: {text!r}")
+        # 3. Screenshot-vision click tasks (hits AI vision API ONLY when asked to click a UI element)
+        click_req = _parse_click_command(text)
+        if click_req is not None:
+            target, button, double = click_req
             try:
-                action_obj = _call_llm_json(spec, text, cfg)
-                _log(f"tier{cfg.tier} llm action: {action_obj}")
-                return _execute_llm_action(action_obj)
+                return _run_screenshot_click(target, button, double, cfg)
             except urllib.error.HTTPError as exc:
                 detail = exc.read(240).decode("utf-8", "replace").replace("\n", " ")
-                return False, f"AI error HTTP {exc.code} ({spec}): {detail[:100]}"
+                return False, f"Vision error HTTP {exc.code}: {detail[:80]}"
             except Exception as exc:
-                return False, f"AI error ({spec}): {str(exc)[:110]}"
+                return False, f"Click error: {str(exc)[:100]}"
 
-        return False, f"No Tier 1 command matched: {text}"
+        # 4. General AI fallback for unmatched / multilingual commands or questions
+        spec = _effective_llm_spec(cfg)
+        _log(f"ai plan via {spec}: {text!r}")
+        try:
+            action_obj = _call_llm_json(spec, text, cfg)
+            _log(f"ai action: {action_obj}")
+            return _execute_llm_action(action_obj)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(240).decode("utf-8", "replace").replace("\n", " ")
+            return False, f"AI error HTTP {exc.code} ({spec}): {detail[:100]}"
+        except Exception as exc:
+            return False, f"AI error ({spec}): {str(exc)[:110]}"
 
     def _handle_utterance(self, pcm: bytes) -> None:
         self._set_state("thinking", note="Transcribing…")
@@ -1174,7 +1630,7 @@ class VoiceController:
             return
 
         # Always log everything heard to desktop.log (shown in Settings Activity Log).
-        _log(f"voice heard (tier {cfg.tier}): {text!r}")
+        _log(f"voice heard: {text!r}")
         self._set_state("working", text=text, note=f"Heard: {text}")
         ok, note = self._dispatch_command(text, cfg)
         if ok and not note:
@@ -1183,9 +1639,9 @@ class VoiceController:
                 self._set_state("listening")
             return
         self._set_state("done" if ok else "error", note=note, text=text)
-        # Hovering logo toast ONLY shows valid commands that are executing / executed.
-        if ok and note:
+        # Hovering logo text box shows valid executed commands (or plain command errors like "Can't find Compose").
+        if note:
             self._emit_toast(note)
-        time.sleep(1.5)
+        time.sleep(1.8 if not ok else 1.5)
         if not self._stop_event.is_set():
             self._set_state("listening")

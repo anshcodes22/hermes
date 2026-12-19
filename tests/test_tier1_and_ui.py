@@ -370,7 +370,11 @@ def test_ui_html_and_shortcut_icon_assets():
     assert 'id="btnOpenSetup"' in html
     assert 'id="setRepo"' not in html
     assert "Updates Repository" not in html
-    assert 'id="tierMatrix"' in html
+    assert 'id="tierMatrix"' not in html
+    assert "data-tier=" not in html
+    assert "Step 1 of 2" in html
+    assert 'id="capabilitiesList"' in html
+    assert "What HERMES Can Do" in html
     assert 'id="logBox"' in html
     assert 'id="brainBadge"' in html
     assert "gemini-3.5-flash-lite" in html
@@ -455,6 +459,62 @@ def test_api_log_and_windows_launcher(tmp_path, monkeypatch):
 
     cmd_path = Path(__file__).resolve().parents[1] / "clients" / "windows" / "packaging" / "hermes.cmd"
     assert "-m hermes.cli desktop" in cmd_path.read_text(encoding="utf-8")
+
+
+def test_zero_api_browser_url_type_and_screenshot_click(monkeypatch):
+    from hermes.ui import desktop, voice
+
+    vc = voice.VoiceController()
+    llm_calls: list[str] = []
+    launched: list[list[str]] = []
+
+    monkeypatch.setattr(
+        voice, "_call_llm_json", lambda spec, text, cfg: llm_calls.append(text) or {"action": "say", "note": "x"}
+    )
+    monkeypatch.setattr(
+        voice, "_find_browser_binary", lambda b: "/usr/bin/google-chrome" if "chrome" in b.lower() else None
+    )
+    monkeypatch.setattr(voice.subprocess, "Popen", lambda argv, **_kw: launched.append(list(argv)))
+    monkeypatch.setattr(
+        voice.shutil,
+        "which",
+        lambda exe: "/usr/bin/xdotool" if exe == "xdotool" else ("/usr/bin/xdg-open" if exe == "xdg-open" else None),
+    )
+
+    cfg = Config(provider="gemini:gemini-3.5-flash-lite")
+
+    # 1. "open YouTube in Chrome" runs locally with ZERO LLM call and targets Chrome directly
+    ok, note = vc._dispatch_command("open YouTube in Chrome", cfg)
+    assert ok is True and "YouTube" in note and "Google-chrome" in note or "Chrome" in note
+    assert launched[-1] == ["/usr/bin/google-chrome", "https://www.youtube.com"]
+    assert llm_calls == []
+
+    # 2. "open Gmail" resolves locally with ZERO LLM call
+    ok2, note2 = vc._dispatch_command("open Gmail", cfg)
+    assert ok2 is True and "Gmail" in note2
+    assert launched[-1] == ["xdg-open", "https://mail.google.com"]
+    assert llm_calls == []
+
+    # 3. "start typing hello world" types locally with ZERO LLM call
+    ok3, note3 = vc._dispatch_command("start typing hello world", cfg)
+    assert ok3 is True and "hello world" in note3
+    assert launched[-1][:2] == ["/usr/bin/xdotool", "type"] and launched[-1][-1] == "hello world"
+    assert llm_calls == []
+
+    # 4. Screenshot-click command parsing & coordinate validation
+    assert voice._parse_click_command("click Compose") == ("Compose", "left", False)
+    assert voice._parse_click_command("double click the Gmail icon") == ("Gmail icon", "left", True)
+    assert voice._parse_click_command("right click folder") == ("folder", "right", False)
+    assert voice._parse_click_command("click") is None
+    assert voice._validate_click_point({"action": "click", "x": 0.25, "y": 0.75}) == (0.25, 0.75)
+    assert voice._validate_click_point({"action": "click", "x": 1.5, "y": 0.2}) is None
+    assert voice._validate_click_point({"action": "not_found", "note": "Can't find X"}) is None
+
+    # 5. Hovering teardrop cursor defines all 7 states + shake curve
+    assert set(desktop._TEARDROP_COLORS) == {"idle", "listening", "thinking", "working", "paused", "error", "done"}
+    assert len(desktop._teardrop_polygon(48.0, 48.0, 21.0)) > 20
+    assert desktop._error_shake_offset(0.05) != 0.0
+    assert desktop._error_shake_offset(0.8) == 0.0
 
 
 def test_desktop_ui_server_auth_settings_and_tier1_run(tmp_path):
