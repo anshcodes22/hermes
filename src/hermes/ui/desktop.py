@@ -343,8 +343,14 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
         state_holder["drawer_open"] = want_open
         wx, wy = win.get_position()
         if want_open:
-            drawer.set_visible(True)
+            # Must clear no_show_all before show_all(), otherwise GTK3 skips children
+            # and leaves both buttons hidden (0x0 drawer).
+            drawer.set_no_show_all(False)
             drawer.show_all()
+            drawer.set_visible(True)
+            badge = widgets.get("update_badge")
+            if badge is not None:
+                badge.set_visible(bool(state_holder["update_available"]))
             sync_window_size()
             if not wayland:
                 nat_w = drawer.get_preferred_width()[1] + 6
@@ -355,7 +361,7 @@ def _run_gtk_desktop(*, port: int = 0, config_path: Path | None = None) -> int:
             sync_window_size()
             if not wayland:
                 win.move(wx + nat_w, wy)
-        _log(f"drawer open={want_open}")
+        _log(f"drawer open={want_open} pref_w={drawer.get_preferred_width()[1]}")
 
     settings_overlay = Gtk.Overlay()
     btn_settings = Gtk.Button(label="⚙")

@@ -497,6 +497,9 @@
           <button class="cta ghost" id="btnCheckUpdates">Check updates</button>
           <button class="cta" id="btnSave">Save Settings</button>
         </div>
+        <div style="text-align:center;margin-top:10px;">
+          <button class="cta ghost" id="btnOpenSetup" style="font-size:12px;padding:6px 12px;">Re-run Setup Wizard</button>
+        </div>
         <div class="tiny-note" id="saveStatus"></div>
       </div>
     </div>
@@ -739,6 +742,7 @@ async function checkUpdates() {
   } catch (_) {}
 }
 $('btnCheckUpdates').onclick = checkUpdates;
+$('btnOpenSetup').onclick = () => loadState('setup');
 $('btnInstallUpdate').onclick = async () => {
   const btn = $('btnInstallUpdate');
   btn.disabled = true;

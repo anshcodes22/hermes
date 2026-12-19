@@ -329,6 +329,27 @@ def test_tier2_voice_includes_tier1_then_falls_back_to_llm(monkeypatch):
     assert ok3 is False
     assert "unsafe" in note3.lower()
 
+    # Non-command background chatter returns silent ignore
+    ok4, note4 = voice._execute_llm_action({"action": "ignore", "note": ""})
+    assert ok4 is True and note4 == ""
+
+
+def test_voice_resolve_open_target_finds_folders(tmp_path, monkeypatch):
+    from hermes.ui import voice
+
+    desktop = tmp_path / "Desktop"
+    proj = desktop / "ProjectHub"
+    proj.mkdir(parents=True)
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    assert voice._resolve_open_target("Project Hub") == ("path", str(proj))
+    assert voice._resolve_open_target("folder Downloads") == ("path", str(downloads))
+    assert voice._resolve_open_target("my downloads folder") == ("path", str(downloads))
+    assert voice._resolve_open_target("https://example.com") == ("url", "https://example.com")
+    assert voice._resolve_open_target("bad; rm -rf /") is None
+
 
 def test_ui_html_and_shortcut_icon_assets():
     from pathlib import Path
@@ -340,6 +361,7 @@ def test_ui_html_and_shortcut_icon_assets():
     assert "color-scheme: dark" in html
     assert "appearance: none" in html
     assert 'id="btnInstallUpdate"' in html
+    assert 'id="btnOpenSetup"' in html
     assert "gemini-3.5-flash-lite" in html
     assert "gemini-2.5-flash" not in html
     assert SYMBOL_PATH.is_file()

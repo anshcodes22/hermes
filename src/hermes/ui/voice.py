@@ -37,9 +37,9 @@ from ..config import Config, load_config, load_credentials
 SAMPLE_RATE = 16000
 FRAME_MS = 100
 FRAME_BYTES = int(SAMPLE_RATE * FRAME_MS / 1000) * 2  # PCM16 mono
-SPEECH_RMS_THRESHOLD = 360.0
+SPEECH_RMS_THRESHOLD = 520.0
 SILENCE_END_FRAMES = 9  # ~0.9s silence ends utterance
-MIN_SPEECH_FRAMES = 3  # ~0.3s minimum speech
+MIN_SPEECH_FRAMES = 5  # ~0.5s minimum speech
 MAX_UTTERANCE_FRAMES = 120  # ~12s hard cap per utterance
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -97,6 +97,161 @@ def pcm_rms(frame: bytes) -> float:
     return math.sqrt(total / count)
 
 
+_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "browser": ("google-chrome", "chromium", "firefox", "brave-browser", "xdg-open"),
+    "chrome": ("google-chrome", "chromium", "chromium-browser"),
+    "firefox": ("firefox",),
+    "files": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+    "filemanager": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+    "explorer": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+    "calculator": ("gnome-calculator", "kcalc", "galculator", "bc"),
+    "calc": ("gnome-calculator", "kcalc", "galculator"),
+    "terminal": ("gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "x-terminal-emulator"),
+    "vscode": ("code",),
+    "code": ("code",),
+    "settings": ("gnome-control-center", "systemsettings"),
+}
+
+_FOLDER_PREFIX_RE = re.compile(r"^(?:the|my|folder|directory|dir)\s+", re.IGNORECASE)
+_FOLDER_SUFFIX_RE = re.compile(r"\s+(?:folder|directory|dir)$", re.IGNORECASE)
+
+
+def _norm_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def _clean_open_label(target: str) -> str:
+    raw = (target or "").strip().strip("\"'")
+    while True:
+        nxt = _FOLDER_PREFIX_RE.sub("", raw).strip()
+        nxt = _FOLDER_SUFFIX_RE.sub("", nxt).strip()
+        if nxt == raw:
+            break
+        raw = nxt
+    return raw
+
+
+def _search_user_folder(query: str) -> Path | None:
+    """Resolve common folder names (e.g. 'Downloads', 'Project Hub') to a real local directory."""
+    cleaned = _clean_open_label(query)
+    if not cleaned:
+        return None
+    norm = _norm_name(cleaned)
+    home = Path.home()
+    std = {
+        "home": home,
+        "desktop": home / "Desktop",
+        "downloads": home / "Downloads",
+        "download": home / "Downloads",
+        "documents": home / "Documents",
+        "docs": home / "Documents",
+        "pictures": home / "Pictures",
+        "photos": home / "Pictures",
+        "videos": home / "Videos",
+        "music": home / "Music",
+        "projects": home / "Projects",
+    }
+    if norm in std and std[norm].exists():
+        return std[norm]
+
+    roots = [home, home / "Desktop", home / "Documents", home / "Downloads", home / "Projects"]
+    seen: set[Path] = set()
+    partial: Path | None = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or entry in seen:
+                continue
+            seen.add(entry)
+            if not entry.is_dir():
+                continue
+            enorm = _norm_name(entry.name)
+            if enorm == norm:
+                return entry
+            if partial is None and len(norm) >= 4 and (norm in enorm or enorm in norm):
+                partial = entry
+            # Also check 1 level deeper under Desktop/Documents/Projects
+            if root != home:
+                try:
+                    for sub in entry.iterdir():
+                        if sub.name.startswith(".") or not sub.is_dir():
+                            continue
+                        snorm = _norm_name(sub.name)
+                        if snorm == norm:
+                            return sub
+                        if partial is None and len(norm) >= 4 and (norm in snorm):
+                            partial = sub
+                except OSError:
+                    continue
+    return partial
+
+
+def _resolve_open_target(target: str) -> tuple[str, str] | None:
+    """Resolve an app name, URL, or folder label into ``('url'|'path'|'bin', value)``."""
+    raw = (target or "").strip()
+    if not raw or _SHELL_META_RE.search(raw):
+        return None
+    if raw.startswith(("http://", "https://")):
+        return ("url", raw)
+    expanded = os.path.expanduser(raw)
+    if (raw.startswith(("~", "/", "./")) or os.path.sep in raw) and os.path.exists(expanded):
+        return ("path", expanded)
+    if os.path.isabs(expanded) and os.path.exists(expanded):
+        return ("path", expanded)
+    # Match exact executable on PATH first (e.g. "google-chrome", "code", "nautilus")
+    if _SAFE_APP_RE.match(raw) and shutil.which(raw):
+        return ("bin", raw)
+    # Match common app aliases
+    alias_key = _norm_name(_clean_open_label(raw))
+    if alias_key in _APP_ALIASES:
+        for exe in _APP_ALIASES[alias_key]:
+            if shutil.which(exe):
+                return ("bin", exe)
+    # Match local user folders (e.g. "Downloads", "folder Downloads", "Project Hub")
+    folder = _search_user_folder(raw)
+    if folder is not None:
+        return ("path", str(folder))
+    # Retry cleaned binary name on PATH
+    cleaned = _clean_open_label(raw)
+    if _SAFE_APP_RE.match(cleaned) and shutil.which(cleaned):
+        return ("bin", cleaned)
+    return None
+
+
+def _launch_resolved(kind: str, value: str) -> tuple[bool, str]:
+    if kind == "bin":
+        subprocess.Popen([value], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True, f"opened {value}"
+    if shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", value], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        label = Path(value).name if kind == "path" else value
+        return True, f"opened {label or value}"
+    return False, "xdg-open not available"
+
+
+def _list_top_folders() -> str:
+    """List a short summary of user top-level folder names (no contents, no secrets)."""
+    home = Path.home()
+    names: list[str] = []
+    for root in (home, home / "Desktop", home / "Documents"):
+        if not root.is_dir():
+            continue
+        try:
+            for p in sorted(root.iterdir()):
+                if p.is_dir() and not p.name.startswith("."):
+                    names.append(str(p))
+                    if len(names) >= 24:
+                        return ", ".join(names)
+        except OSError:
+            continue
+    return ", ".join(names)
+
+
 def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
     """Best-effort execution of Tier 1 instant command lines on Linux."""
     ran: list[str] = []
@@ -104,14 +259,13 @@ def _execute_instant_lines(lines: list[str]) -> tuple[bool, str]:
     for line in lines:
         if line.startswith('open "') and line.endswith('"'):
             target = line[6:-1]
-            if shutil.which(target):
-                subprocess.Popen([target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                ran.append(f"opened {target}")
-            elif shutil.which("xdg-open"):
-                subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                ran.append(f"opened {target}")
-            else:
-                return False, f"App not found: {target}"
+            resolved = _resolve_open_target(target)
+            if resolved is None:
+                return False, f"Not found locally: {target}"
+            ok, msg = _launch_resolved(*resolved)
+            if not ok:
+                return False, msg
+            ran.append(msg)
         elif line.startswith("press "):
             combo = line[6:].strip()
             if not xdotool:
@@ -163,14 +317,19 @@ def _extract_json_object(text: str) -> dict[str, object] | None:
 
 
 def _llm_system_prompt() -> str:
+    folders = _list_top_folders()
+    folder_hint = f"\nUser folders on this machine: {folders}\n" if folders else "\n"
     return (
         "You are HERMES, a fast Linux desktop voice assistant. "
+        "The user may speak English, Hindi, or Hinglish. "
         "Reply with ONLY a single compact JSON object describing one safe action:\n"
-        '- Open app, URL, or folder: {"action":"open","target":"firefox","note":"Opening Firefox"}\n'
-        "  (For URLs use https://..., for folders use ~/Downloads or /path, for apps use binary name.)\n"
+        '- Open app, URL, or folder: {"action":"open","target":"/full/path/or/app","note":"Opening ..."}\n'
+        "  (For URLs use https://..., for folders use the exact path below, for apps use binary name.)\n"
         '- Press keyboard shortcut: {"action":"press","keys":"control+t","note":"New tab"}\n'
         '- Scroll: {"action":"scroll","direction":"down","amount":5,"note":"Scrolling down"}\n'
-        '- Answer a question or explain briefly: {"action":"say","note":"Short plain answer"}\n'
+        '- Direct short answer to a clear question: {"action":"say","note":"Short plain answer"}\n'
+        '- Random background chatter, noise, or not a command/question: {"action":"ignore","note":""}'
+        f"{folder_hint}"
         "Do NOT include markdown, shell commands, rm/sudo, or extra text outside the JSON."
     )
 
@@ -302,6 +461,9 @@ def _execute_llm_action(action_obj: dict[str, object]) -> tuple[bool, str]:
     action = str(action_obj.get("action") or "say").strip().lower()
     note = str(action_obj.get("note") or "").strip()[:140]
 
+    if action == "ignore":
+        return True, ""
+
     if action == "say":
         return True, note or "Done"
 
@@ -309,24 +471,11 @@ def _execute_llm_action(action_obj: dict[str, object]) -> tuple[bool, str]:
         target = str(action_obj.get("target") or "").strip()
         if not target or _SHELL_META_RE.search(target):
             return False, "Refused unsafe open target"
-        if target.startswith(("http://", "https://")):
-            if not shutil.which("xdg-open"):
-                return False, "xdg-open not available to open URLs"
-            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True, note or f"Opened {target}"
-        expanded = os.path.expanduser(target)
-        if os.path.exists(expanded):
-            if shutil.which("xdg-open"):
-                subprocess.Popen(["xdg-open", expanded], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return True, note or f"Opened {target}"
-            return False, "xdg-open not available"
-        if not _SAFE_APP_RE.match(target):
-            return False, f"Unrecognized app/target: {target}"
-        if shutil.which(target):
-            subprocess.Popen([target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True, note or f"Opened {target}"
-        # Try common Linux alias via xdg-open only for known app names not found on PATH
-        return False, f"App not found: {target}"
+        resolved = _resolve_open_target(target)
+        if resolved is None:
+            return False, f"App/folder not found: {target}"
+        ok, msg = _launch_resolved(*resolved)
+        return (ok, note or msg) if ok else (False, msg)
 
     if action == "press":
         keys = str(action_obj.get("keys") or "").strip().lower()
@@ -383,7 +532,12 @@ def _transcribe_pcm(pcm: bytes, stt_spec: str, cfg: Config) -> str:
             "contents": [
                 {
                     "parts": [
-                        {"text": "Transcribe this audio verbatim. Return only the spoken words."},
+                        {
+                            "text": (
+                                "Transcribe this audio verbatim. Return only the spoken words, "
+                                "or an empty string if there is only background noise, silence, or unintelligible chatter."
+                            )
+                        },
                         {
                             "inline_data": {
                                 "mime_type": "audio/wav",
@@ -628,9 +782,12 @@ class VoiceController:
             try:
                 lines = instant.plan(intent, 1280, 720, (640, 360))
                 ok, note = _execute_instant_lines(lines)
-                return ok, note
+                if ok or cfg.tier < 2:
+                    return ok, note
+                _log(f"tier1 miss ({note}); falling back to tier{cfg.tier} llm")
             except instant.InstantError as exc:
-                return False, str(exc)
+                if cfg.tier < 2:
+                    return False, str(exc)
 
         if cfg.tier >= 2:
             spec = _effective_llm_spec(cfg)
@@ -671,6 +828,11 @@ class VoiceController:
         _log(f"voice heard (tier {cfg.tier}): {text!r}")
         self._set_state("working", text=text, note=f"Heard: {text}")
         ok, note = self._dispatch_command(text, cfg)
+        if ok and not note:
+            _log("voice ignored non-command chatter")
+            if not self._stop_event.is_set():
+                self._set_state("listening")
+            return
         self._set_state("done" if ok else "error", note=note, text=text)
         time.sleep(1.5)
         if not self._stop_event.is_set():
