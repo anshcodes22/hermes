@@ -4,12 +4,9 @@ reports the wrong version (hermes --version, the MSI, the Mac updater)."""
 
 from __future__ import annotations
 
-import plistlib
 import re
 import tomllib
 from pathlib import Path
-
-import pytest
 
 import hermes
 
@@ -32,24 +29,6 @@ def test_the_client_crates_and_their_lock_entries_carry_it():
     ours = {p["name"]: p["version"] for p in lock["package"] if p["name"].startswith("hermes-") and "source" not in p}
     assert ours, "no workspace crates in Cargo.lock"
     assert {name: VERSION for name in ours} == ours
-
-
-def test_the_mac_app_carries_it():
-    plist = ROOT / "app" / "Resources" / "Hermes-Info.plist"
-    if not plist.exists():
-        pytest.skip("no Mac app in this tree")
-    assert plistlib.loads(plist.read_bytes())["CFBundleShortVersionString"] == VERSION
-
-
-def test_the_mac_app_shows_it_in_settings():
-    swift = ROOT / "app" / "Sources" / "HermesCore" / "Protocol.swift"
-    if not swift.exists():
-        pytest.skip("no Mac app in this tree")
-    text = swift.read_text(encoding="utf-8")
-    assert re.findall(r'public static let version = "([^"]+)"', text) == [VERSION]
-    # The hello's client name carries MAJOR.MINOR only.
-    major_minor = ".".join(VERSION.split(".")[:2])
-    assert re.findall(r'public static let clientName = "Hermes\.app/([^"]+)"', text) == [major_minor]
 
 
 def test_the_msi_build_defaults_to_it():

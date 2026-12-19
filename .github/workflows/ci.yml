@@ -1,7 +1,7 @@
 # The merge gate. Every pull request and every push to main runs the same
-# checks as `make ci` (CONTRIBUTING.md), one job per part, so each job name is
+# checks as `make ci`, one job per part, so each job name is
 # a short, stable required check: lint, schema, python-*, rust-*, linux-e2e,
-# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review.
+# gitleaks, audit, workflows, leak-scan, dependency-review, msi.
 # Read-only token, no secrets, no pull_request_target, actions pinned by commit.
 name: CI
 
@@ -62,7 +62,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos, os: macos-latest }
           - { name: ubuntu, os: ubuntu-latest }
           - { name: windows, os: windows-latest }
     steps:
@@ -72,7 +71,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-      - name: Tests with coverage (floor on macOS)
+      - name: Tests with coverage
         if: runner.os != 'Windows'
         run: make ci-python
       # The Makefile uses .venv/bin; Windows runs the same install and tests.
@@ -91,7 +90,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos, os: macos-latest }
           - { name: ubuntu, os: ubuntu-latest }
           - { name: windows, os: windows-latest }
     defaults:
@@ -172,39 +170,6 @@ jobs:
         run: cargo build --locked --manifest-path clients/Cargo.toml -p hermes-linux --features pipewire
       - name: AppImage with the bundled brain (built, never uploaded)
         run: clients/linux/packaging/build-appimage.sh
-
-  swift:
-    name: swift
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Toolchain
-        run: |
-          sw_vers
-          swift --version
-      - name: swift build and swift test
-        run: make ci-swift
-
-  # A clean Mac, the way a user starts: one command, then the doctor. CI only:
-  # it writes the app's settings, so `make ci` never runs it on a dev machine.
-  install:
-    name: install
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: One-command install (brain and Hermes.app, debug build)
-        run: scripts/install.sh --debug
-      - name: Doctor runs
-        run: make doctor
 
   gitleaks:
     name: gitleaks

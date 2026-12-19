@@ -1,57 +1,24 @@
-# Hermes: one-word entry points. Everything stays inside this folder (.venv, app/build).
+# Hermes: one-word entry points for Linux and Windows. Everything stays inside this folder (.venv).
 PY := .venv/bin/python
 CLI := $(PY) -m hermes.cli
 
-.PHONY: app app-debug app-stable app-adhoc forget-signing brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
+.PHONY: brain doctor demo test test-python clean help
 
 help:
-	@echo "make app         Python brain + Hermes.app in one go (scripts/install.sh), signed with a"
-	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
-	@echo "make app-debug   same, with a faster debug build of the app"
-	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
-	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
-	@echo "make open        open app/build/Hermes.app"
 	@echo "make doctor      check permissions, keys and models, with fixes in plain words"
 	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
-	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
-	@echo "make dmg         dist/Hermes.dmg with the brain inside (scripts/build_dmg.sh)"
-	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
+	@echo "make brain       run the brain on ws://127.0.0.1:8765"
 	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
-	@echo "make test        Python tests and Swift tests"
-	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
+	@echo "make test        Python tests"
+	@echo "make test-all    brain, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
 	@echo "make check-linux type-check the Linux client for x86_64 Linux from any OS (rustup target)"
-	@echo "make ci          the merge gate: lint, schema, tests with coverage, Rust, Swift, security (what CI runs)"
+	@echo "make ci          the merge gate: lint, schema, tests with coverage, Rust, security (what CI runs)"
 	@echo "make fmt         format Python (ruff) and Rust (cargo fmt), and apply safe lint fixes"
 	@echo "make clean       remove .venv and build output"
 
-app:
-	HERMES_SIGNING=stable scripts/install.sh
-
-app-debug:
-	HERMES_SIGNING=stable scripts/install.sh --debug
-
-# The old name: make app is stable now (public #831).
-app-stable: app
-
-app-adhoc:
-	HERMES_SIGNING=adhoc scripts/install.sh
-
-# Removes only what app/scripts/local-identity.sh made. macOS then asks for
-# the permissions again after the next build.
-forget-signing:
-	-security delete-keychain "$(HOME)/Library/Keychains/hermes-signing.keychain-db"
-	rm -f "$(HOME)/Library/Application Support/Hermes/signing-keychain.pass"
-	@echo "Removed the local signing identity. The next make app creates a new one, or use make app-adhoc."
-
-brain-only:
-	scripts/install.sh --brain
-
-open:
-	open app/build/Hermes.app
-
 $(PY):
-	scripts/install.sh --brain
+	$(MAKE) venv
 
 brain: $(PY)
 	$(CLI) serve
@@ -62,30 +29,21 @@ doctor: $(PY)
 demo: $(PY)
 	$(CLI) run --provider fake:demo --decider local --text "show me a dry run"
 
-dmg:
-	scripts/build_dmg.sh
-
-dmg-check:
-	scripts/check_dmg.sh
-
-test: test-python test-swift
+test: test-python
 
 test-python: $(PY)
 	$(PY) -m pip install --quiet --disable-pip-version-check -e '.[dev]' 2>/dev/null || uv pip install --quiet --python $(PY) -e '.[dev]'
 	$(PY) -m pytest -p no:cacheprovider
 
-test-swift:
-	app/scripts/test.sh
-
 clean:
-	rm -rf .venv app/build app/.build build/dmg dist
+	rm -rf .venv dist
 
 # ---------------------------------------------------------------- monorepo parts (clients/MONOREPO.md)
 # These targets never write the installed app's brain path: `make venv` builds
 # .venv for tests only.
 CLIENTS := clients/Cargo.toml
 
-.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
+.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux build-clients check-linux e2e-linux appimage-linux
 
 # The Windows backends type-check from any OS: `rustup target add
 # x86_64-pc-windows-msvc` for the pinned toolchain first (no linker needed).
@@ -103,14 +61,13 @@ venv:
 	@if [ ! -x $(PY) ]; then if command -v uv >/dev/null 2>&1; then uv venv --quiet --python ">=3.11" .venv; else python3 -m venv .venv; fi; fi
 	@if command -v uv >/dev/null 2>&1; then uv pip install --quiet --python $(PY) -e '.[dev]'; else $(PY) -m pip install --quiet --disable-pip-version-check -e '.[dev]'; fi
 
-test-all: test-brain test-macos test-clients
+test-all: test-brain test-clients
 
 test-brain: venv
 	$(PY) -m pytest -p no:cacheprovider
 
 test-protocol: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py
-	app/scripts/test.sh --filter ProtocolSpecTests
 	cargo test --locked --manifest-path $(CLIENTS) -p hermes-client-core --test spec
 	cargo test --locked --manifest-path $(CLIENTS) -p hermes-protocol --test spec
 
@@ -160,9 +117,6 @@ e2e-linux: venv
 appimage-linux:
 	clients/linux/packaging/build-appimage.sh
 
-test-macos:
-	app/scripts/test.sh
-
 build-clients:
 	cargo build --locked --release --manifest-path $(CLIENTS)
 
@@ -182,12 +136,7 @@ CARGO = PATH="$(TOOLCHAIN_BIN):$$PATH" cargo
 # sits one point under it. Raise it when coverage goes up, never lower it.
 # Linux and Windows skip the macOS-only modules, so they report coverage
 # without a floor.
-COV_FLOOR := 80.11
-ifeq ($(shell uname -s),Darwin)
-COV_FAIL_UNDER := $(COV_FLOOR)
-else
 COV_FAIL_UNDER := 0
-endif
 # Own temp folder: the shared system one is cleaned up by other pytest runs on
 # the same machine, which fails tests at setup.
 PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
@@ -196,9 +145,9 @@ PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
 GATE_PY = $(firstword $(wildcard $(PY)) $(wildcard $(TPY)/python) python3)
 LEAK_SCAN = $(GATE_PY) scripts/ci/gate.py leaks
 
-.PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-python ci-rust ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
+.PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-python ci-rust ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-ci: ci-lint ci-schema ci-python ci-rust ci-swift ci-security
+ci: ci-lint ci-schema ci-python ci-rust ci-security
 	@echo "make ci: PASS"
 
 CI_TOOLS := tools-python tools-gitleaks tools-actionlint tools-cargo-deny
@@ -247,19 +196,6 @@ ci-rust: venv
 	HERMES_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
 	# The deny patterns' timing guard (debug builds skip it).
 	$(CARGO) test --locked --release --manifest-path $(CLIENTS) -p hermes-gate --test backtracking
-
-# A bare @State attribute fails to build with the macOS 27 SDK under Command
-# Line Tools (it is a macro there whose plugin ships only with Xcode, #386).
-# Views use @ViewState (app/Sources/*/ViewState.swift) instead. Catches
-# @State, @SwiftUI.State and @State<...>; comment lines are skipped.
-ci-swift-lint:
-	@if grep -rnE '@(SwiftUI\.)?State([^A-Za-z0-9_]|$$)' app/Sources app/Tests | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then \
-		echo "bare @State found: use @ViewState instead (#386)"; exit 1; fi
-
-ci-swift: ci-swift-lint
-	@if [ "$$(uname -s)" = Darwin ]; then \
-		swift build --package-path app && app/scripts/test.sh; \
-	else echo "swift: macOS only, skipped on $$(uname -s)"; fi
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 

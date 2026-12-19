@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "anshcodes22" }]
 classifiers = [
-  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
   "Operating System :: Microsoft :: Windows",
   "Programming Language :: Python :: 3",
 ]
@@ -61,15 +61,6 @@ dependencies = [
   "msgpack==1.2.4",
   "pillow==13.0.0",
   "mss==10.2.0",
-  "pyobjc-core==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-Cocoa==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-Quartz==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-ScreenCaptureKit==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-ApplicationServices==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-AVFoundation==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-CoreMedia==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-CoreAudio==13.1; sys_platform == 'darwin'",
-  "pyobjc-framework-CoreText==13.1; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]

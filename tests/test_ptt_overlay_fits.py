@@ -25,8 +25,6 @@ LIMIT = 40  # app/Sources/HermesCore/CompanionNotice.swift: limit
 
 
 def test_overlay_limit_matches_the_app():
-    swift = open("app/Sources/HermesCore/CompanionNotice.swift").read()
-    assert f"public static let limit = {LIMIT}" in swift
     assert OVERLAY_CHARS == LIMIT
 
 

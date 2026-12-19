@@ -148,15 +148,14 @@ $Want = ($PythonVersion -split '\.')[0..1] -join '.'
 $HostMinor = (& $HostPython -c "import sys; print('%d.%d' % sys.version_info[:2])").Trim()
 if ($LASTEXITCODE -ne 0) { throw "cannot run the host Python '$HostPython'" }
 if ($HostMinor -ne $Want) { throw "the host Python is $HostMinor; it must be $Want, like the embeddable Python" }
-# As the macOS DMG build does (scripts/dmg_brain.py): every dependency is an
-# exact pin in pyproject.toml, installed from scripts/brain-lock-windows.txt
-# with --require-hashes --no-deps from PyPI only, with no pip config file and
-# no PIP_* variable from this machine. The lock must match the pins, and pip's
-# report must hold exact pins only. The brain itself is then built offline
-# with the setuptools the lock installed into a throwaway build venv
-# (--no-build-isolation --no-index), so nothing unhashed is downloaded.
+# Every dependency is an exact pin in pyproject.toml, installed from
+# scripts/brain-lock-windows.txt with --require-hashes --no-deps from PyPI only,
+# with no pip config file and no PIP_* variable from this machine. The lock must
+# match the pins, and pip's report must hold exact pins only. The brain itself
+# is then built offline with the setuptools the lock installed into a throwaway
+# build venv (--no-build-isolation --no-index), so nothing unhashed is downloaded.
 $Lock = Join-Path $Root "scripts\brain-lock-windows.txt"
-$LockTool = Join-Path $Root "scripts\dmg_brain.py"
+$LockTool = Join-Path $Root "scripts\brain_lock.py"
 Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
 $env:PIP_CONFIG_FILE = "nul"  # os.devnull on Windows: pip reads no config file
 $env:PIP_NO_INPUT = "1"
@@ -193,8 +192,7 @@ Remove-Item -LiteralPath $BuildVenv -Recurse -Force
 #   so the modules compileall and its workers import would be cached with full
 #   paths first and then skipped as up to date.
 Get-ChildItem -LiteralPath $SitePackages -Recurse -Filter "direct_url.json" | Remove-Item -Force
-# Leave out what the brain never runs, as PRUNE_SITE in scripts\dmg_brain.py
-# does for the DMG. setuptools only builds the brain above: its unsigned cli
+# Leave out what the brain never runs, as PRUNE_SITE in scripts\brain_lock.py does. setuptools only builds the brain above: its unsigned cli
 # and gui launchers would ship, and distutils-precedence.pth would run at every
 # brain start, even under -I. Of pywin32 the brain uses only what mcp imports
 # (mcp\os\win32\utilities.py: pywintypes, win32api, win32con, win32job), so
